@@ -340,9 +340,12 @@ hf_self_chain() {
     echo "$$"
 }
 
-# PIDs (this user) of Wine processes that belong to this prefix.
+# PIDs (this user) of Wine processes that belong to this prefix. The environment
+# is the primary signal, but Android may hide /proc/<pid>/environ and the
+# wineserver daemon is not always reached by `wineserver -k`, so fall back to the
+# process's cwd/exe/cmdline (wineserver runs from <prefix>/.wineserver/server-*).
 hf_wine_pids() {
-    local d pid cmd skip want="WINEPREFIX=$WINEPREFIX"
+    local d pid cmd env cwd exe skip want="WINEPREFIX=$WINEPREFIX" pfx="${WINEPREFIX%/}"
     skip=" $(hf_self_chain | tr '\n' ' ') "
     for d in /proc/[0-9]*; do
         pid=${d#/proc/}
@@ -350,21 +353,40 @@ hf_wine_pids() {
         [ -O "$d" ] || continue
         cmd=$(tr '\0' ' ' <"$d/cmdline" 2>/dev/null) || continue
         case "$cmd" in *[Ww]ine*|*.[Ee][Xx][Ee]*) ;; *) continue ;; esac
-        tr '\0' '\n' <"$d/environ" 2>/dev/null | grep -qxF "$want" && echo "$pid"
+        env=$(tr '\0' '\n' <"$d/environ" 2>/dev/null)
+        if printf '%s\n' "$env" | grep -qxF "$want"; then echo "$pid"; continue; fi
+        cwd=$(readlink "$d/cwd" 2>/dev/null) || cwd=""
+        exe=$(readlink "$d/exe" 2>/dev/null) || exe=""
+        case "$cwd/" in "$pfx"/*) echo "$pid"; continue ;; esac
+        case "$exe" in "$pfx"/*) echo "$pid"; continue ;; esac
+        case "$cmd" in *"$pfx"*) echo "$pid"; continue ;; esac
     done
 }
 
-# Normal prefix shutdown first, then TERM/KILL for whatever is left.
+# Normal prefix shutdown first, then TERM/KILL for whatever is left. `wineserver
+# -k` needs WINEPREFIX and is run from inside the prefix so a build that resolves
+# the server directory relative to the cwd still finds the running daemon.
 aoe_stop_wine() {
-    local pid
-    bounded 20 hwineserver -k >/dev/null 2>&1
-    bounded 25 hwineserver -w >/dev/null 2>&1
-    [ -z "$(hf_wine_pids)" ] && return 0
-    for pid in $(hf_wine_pids); do kill -TERM "$pid" 2>/dev/null; done
-    sleep 2
-    for pid in $(hf_wine_pids); do kill -KILL "$pid" 2>/dev/null; done
-    sleep 0.5
-    [ -z "$(hf_wine_pids)" ]
+    local pid pids i
+    (
+        cd "$WINEPREFIX" 2>/dev/null || exit 0
+        bounded 20 hwineserver -k >/dev/null 2>&1
+        bounded 20 hwineserver -w >/dev/null 2>&1
+    )
+    for i in 1 2 3; do
+        pids=$(hf_wine_pids)
+        [ -z "$pids" ] && return 0
+        for pid in $pids; do kill -TERM "$pid" 2>/dev/null; done
+        sleep 2
+        for pid in $(hf_wine_pids); do kill -KILL "$pid" 2>/dev/null; done
+        sleep 1
+    done
+    pids=$(hf_wine_pids)
+    if [ -n "$pids" ]; then
+        aoe_warn "Wine processes still running after stop: $(printf '%s ' $pids)"
+        return 1
+    fi
+    return 0
 }
 
 # ------------------------------------------------------------- port 47624 ----
@@ -724,7 +746,8 @@ case "$cmd" in
             available/available) aoe_say "Port $PORT was not held; nothing to clear." ;;
             *)                   aoe_say "Still busy: the owner is not this prefix's Wine (or Android hides it)." ;;
         esac ;;
-    stop)         aoe_stop_wine && aoe_say "Wine processes of this prefix stopped." ;;
+    stop)         if aoe_stop_wine; then aoe_say "Wine processes of this prefix stopped."
+                  else aoe_warn "Some Wine processes are still running (see above); try: aoe2-voobly stop again, or pkill -9 wineserver"; exit 1; fi ;;
     status)
         aoe_say "Prefix    : $WINEPREFIX"
         aoe_say "Desktop   : ${AOE_RES:-none} (auto is measured at each launch)"

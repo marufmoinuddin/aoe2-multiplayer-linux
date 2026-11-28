@@ -146,7 +146,13 @@ def run(argv, env=None, cwd=None, timeout=180, check=True):
     logging.info('RUN %s cwd=%s', shlex.join(argv), cwd)
     if VERBOSE:
         say(f'  $ {shlex.join(argv)}', '2')
-    with tempfile.TemporaryFile(mode='w+') as output:
+    # Child output goes to a disk-backed file, never to a RAM-backed /tmp: Wine
+    # daemons inherit the descriptor and can keep writing after `wine` exits, so
+    # an unbounded tmpfs buffer is a real OOM risk (e.g. wineboot on a chatty or
+    # hung setup). Only a bounded head+tail is read back into memory.
+    scratch_dir = DATA / 'logs'
+    scratch_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(mode='w+b', dir=scratch_dir) as output:
         proc = sp.Popen(argv, env=env, cwd=cwd, stdout=output, stderr=sp.STDOUT,
                         start_new_session=True)
         start = time.monotonic()
@@ -181,8 +187,18 @@ def run(argv, env=None, cwd=None, timeout=180, check=True):
             raise
         if sys.stdout.isatty():
             print('\r\033[K', end='', flush=True)
-        output.seek(0)
-        text = output.read()
+        size = output.seek(0, os.SEEK_END)
+        head_cap, tail_cap = 64 * 1024, 512 * 1024
+        if size <= head_cap + tail_cap:
+            output.seek(0)
+            text = output.read().decode('utf-8', 'replace')
+        else:
+            output.seek(0)
+            head = output.read(head_cap)
+            output.seek(-tail_cap, os.SEEK_END)
+            tail = output.read()
+            marker = f'\n... [{size - head_cap - tail_cap} bytes truncated] ...\n'.encode()
+            text = (head + marker + tail).decode('utf-8', 'replace')
     logging.info('EXIT %s\n%s', proc.returncode, text)
     if VERBOSE:
         lines = text.rstrip('\n').splitlines()
@@ -719,8 +735,14 @@ def wine_env(prefix, extra=None):
         if key.startswith(('WINE', 'BOX64_', 'BOX86_', 'FEX_')) or key in (
                 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'STAGING_WRITECOPY', 'VOOBLY_DLLOVERRIDES'):
             env.pop(key, None)
+    # Wine's temp files must not land in a RAM-backed /tmp, and disabling Mono
+    # and Gecko stops wineboot from launching their installers (a large .NET
+    # runtime download/install that can consume hundreds of MB during stage 4).
+    tmp = DATA / 'tmp'
+    tmp.mkdir(parents=True, exist_ok=True)
     env.update(WINEPREFIX=str(prefix), WINEARCH=PREFIX_ARCH, WINEDEBUG='-all',
-               WINEDLLOVERRIDES='winemenubuilder.exe=d',
+               WINEDLLOVERRIDES='mscoree,mshtml,winemenubuilder.exe=d',
+               TMPDIR=str(tmp), TEMP=str(tmp), TMP=str(tmp),
                WINE=str(DATA / 'bin' / 'wine'), WINESERVER=str(DATA / 'bin' / 'wineserver'))
     env['PATH'] = str(DATA / 'bin') + ':' + env.get('PATH', '')
     if ROUTE == 'box64':
@@ -731,7 +753,7 @@ def wine_env(prefix, extra=None):
     return env
 
 
-WRAPPER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\nRUNNER=@RUNNER_Q@\nBIN=@BIN_Q@\nROUTE=@ROUTE_Q@\nEMULATOR=@EMU_Q@\nPREFIX_ARCH=@ARCH_Q@\nPREFIX_DEFAULT=@PREFIX_Q@\nNAME="${0##*/}"\ncase "$NAME" in wine|wineserver) ;; *) exit 2;; esac\nunset WINE64 WINELOADER WINEDLLPATH LD_PRELOAD LD_LIBRARY_PATH\nunset WINE_DISABLE_FULLSCREEN_HACK STAGING_WRITECOPY\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="${WINEPREFIX:-$PREFIX_DEFAULT}"\nexport WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-winemenubuilder.exe=d}"\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_PATH="$BIN:$RUNNER/bin"\n    export BOX64_NOBANNER=1\n    export BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\ncmd=("$RUNNER/bin/$NAME")\n[[ "$ROUTE" == native ]] || cmd=("$EMULATOR" "${cmd[@]}")\nif [[ "$NAME" == wine && "${1:-}" == --version ]]; then\n    tmp="$(mktemp)" || exit 1\n    trap \'rm -f -- "$tmp"\' EXIT\n    "${cmd[@]}" "$@" >"$tmp" 2>&1\n    rc=$?\n    if [[ "$rc" -eq 0 ]] && grep -q \'^wine-\' "$tmp"; then\n        sed -n \'/^wine-/p\' "$tmp"\n    else\n        cat "$tmp" >&2\n        [[ "$rc" -ne 0 ]] || rc=1\n    fi\n    exit "$rc"\nfi\n# No pipe between the emulator and application output.\nexec "${cmd[@]}" "$@"\n'
+WRAPPER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\nRUNNER=@RUNNER_Q@\nBIN=@BIN_Q@\nROUTE=@ROUTE_Q@\nEMULATOR=@EMU_Q@\nPREFIX_ARCH=@ARCH_Q@\nPREFIX_DEFAULT=@PREFIX_Q@\nNAME="${0##*/}"\ncase "$NAME" in wine|wineserver) ;; *) exit 2;; esac\nunset WINE64 WINELOADER WINEDLLPATH LD_PRELOAD LD_LIBRARY_PATH\nunset WINE_DISABLE_FULLSCREEN_HACK STAGING_WRITECOPY\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="${WINEPREFIX:-$PREFIX_DEFAULT}"\nexport WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES="${WINEDLLOVERRIDES:-mscoree,mshtml,winemenubuilder.exe=d}"\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_PATH="$BIN:$RUNNER/bin"\n    export BOX64_NOBANNER=1\n    export BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\ncmd=("$RUNNER/bin/$NAME")\n[[ "$ROUTE" == native ]] || cmd=("$EMULATOR" "${cmd[@]}")\nif [[ "$NAME" == wine && "${1:-}" == --version ]]; then\n    tmp="$(mktemp)" || exit 1\n    trap \'rm -f -- "$tmp"\' EXIT\n    "${cmd[@]}" "$@" >"$tmp" 2>&1\n    rc=$?\n    if [[ "$rc" -eq 0 ]] && grep -q \'^wine-\' "$tmp"; then\n        sed -n \'/^wine-/p\' "$tmp"\n    else\n        cat "$tmp" >&2\n        [[ "$rc" -ne 0 ]] || rc=1\n    fi\n    exit "$rc"\nfi\n# No pipe between the emulator and application output.\nexec "${cmd[@]}" "$@"\n'
 
 
 def install_wrappers(runner, fex, prefix=None):
@@ -1083,7 +1105,7 @@ def make_icon(exe, ident, title):
     return svg
 
 
-LAUNCHER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\numask 077\nBASE=@BASE_Q@\nRUNNER=@RUNNER_Q@\nPREFIX=@PREFIX_Q@\nGAME=@GAME_Q@\nDRIVE_PREF=@DRIVE_Q@\nGAME_REL=@REL_Q@\nMARKER=@MARKER_Q@\nFIXED_TARGET=@TARGET_Q@\nPREFIX_ARCH=@ARCH_Q@\nROUTE=@ROUTE_Q@\nTITLE=@TITLE_Q@\nBIN="$BASE/bin"\nLOG="$BASE/logs/@SLUG@-$(date +%Y%m%d-%H%M%S)-$$.log"\n[[ -x "$BIN/wine" && -x "$RUNNER/bin/wine" ]] || { echo \'Wine runner/wrapper missing.\' >&2; exit 1; }\n[[ -f "$PREFIX/system.reg" ]] || { echo \'Prefix missing.\' >&2; exit 1; }\ngrep -q "^#arch=$PREFIX_ARCH\\$" "$PREFIX/system.reg" || { echo \'Wrong prefix architecture.\' >&2; exit 1; }\nfor var in ${!WINE@} ${!BOX64_@} ${!BOX86_@} ${!FEX_@}; do\n    unset "$var"\ndone\nunset LD_PRELOAD LD_LIBRARY_PATH STAGING_WRITECOPY VOOBLY_DLLOVERRIDES\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="$PREFIX" WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES=\'winemenubuilder.exe=d\'\nexport WINEDEBUG=\'-all,err+all\'\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_NOBANNER=1 BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\nmkdir -p "$BASE/logs"\n# Locks are per shared game directory, not per emulator/prefix.\nLOCKFILE=@LOCK_Q@\nmkdir -p "$(dirname "$LOCKFILE")"\nexec 9>"$LOCKFILE"\nflock -n 9 || { echo \'Another managed game/Voobly launcher is using this game directory.\' >&2; exit 1; }\nHELPER="$BASE/tools/clear-directplay-conflict.sh"\nif [[ -x "$HELPER" ]]; then\n    # Force-start: always free port 47624 before launching.\n    "$HELPER" --force || echo "warning: port 47624 is still in use; continuing anyway." >&2\nfi\nensure_drive() {\n    local letter link\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ "$(readlink -f "$link" 2>/dev/null)" == "$(readlink -f "$GAME")" ]]; then\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ ! -e "$link" && ! -L "$link" ]]; then\n            ln -s -- "$GAME" "$link" || return 1\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    return 1\n}\nif [[ -n "$GAME_REL" ]]; then\n    TARGET="$GAME/$GAME_REL"\nelse\n    TARGET="$FIXED_TARGET"\n    DRIVE="$(ensure_drive || true)"\n    if [[ -n "$DRIVE" ]]; then\n        printf \'Game mapping: %s -> %s\\n\' "$DRIVE" "$GAME"\n    else\n        echo \'No spare drive letter; select the game through Z: in Voobly.\' >&2\n    fi\nfi\n[[ -f "$TARGET" ]] || { echo "Missing executable: $TARGET" >&2; exit 1; }\ncd "$GAME" || exit 1\nprintf \'Starting %s via %s without a time limit.\\nLog: %s\\n\' "$TITLE" "$ROUTE" "$LOG"\n"$WINE" "$TARGET" @ARGS@ "$@" 9>&- >"$LOG" 2>&1 &\nchild=$!\n# Sample process mappings to flag accidental fallback to the other emulator.\nsleep 1\nif ! python3 "$BASE/tools/audit-route.py" "$PREFIX" "$ROUTE" >>"$LOG" 2>&1; then\n    echo "Wrong emulator detected. Close the application; inspect $LOG" >&2\nfi\nwait "$child"\nrc=$?\nprintf \'@SLUG@_EXIT=%s\\nLog: %s\\n\' "$rc" "$LOG"\n[[ "$rc" -eq 0 ]] || tail -n 80 "$LOG"\nexit "$rc"\n'
+LAUNCHER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\numask 077\nBASE=@BASE_Q@\nRUNNER=@RUNNER_Q@\nPREFIX=@PREFIX_Q@\nGAME=@GAME_Q@\nDRIVE_PREF=@DRIVE_Q@\nGAME_REL=@REL_Q@\nMARKER=@MARKER_Q@\nFIXED_TARGET=@TARGET_Q@\nPREFIX_ARCH=@ARCH_Q@\nROUTE=@ROUTE_Q@\nTITLE=@TITLE_Q@\nBIN="$BASE/bin"\nLOG="$BASE/logs/@SLUG@-$(date +%Y%m%d-%H%M%S)-$$.log"\n[[ -x "$BIN/wine" && -x "$RUNNER/bin/wine" ]] || { echo \'Wine runner/wrapper missing.\' >&2; exit 1; }\n[[ -f "$PREFIX/system.reg" ]] || { echo \'Prefix missing.\' >&2; exit 1; }\ngrep -q "^#arch=$PREFIX_ARCH\\$" "$PREFIX/system.reg" || { echo \'Wrong prefix architecture.\' >&2; exit 1; }\nfor var in ${!WINE@} ${!BOX64_@} ${!BOX86_@} ${!FEX_@}; do\n    unset "$var"\ndone\nunset LD_PRELOAD LD_LIBRARY_PATH STAGING_WRITECOPY VOOBLY_DLLOVERRIDES\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="$PREFIX" WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES=\'mscoree,mshtml,winemenubuilder.exe=d\'\nexport WINEDEBUG=\'-all,err+all\'\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_NOBANNER=1 BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\nmkdir -p "$BASE/logs"\n# Locks are per shared game directory, not per emulator/prefix.\nLOCKFILE=@LOCK_Q@\nmkdir -p "$(dirname "$LOCKFILE")"\nexec 9>"$LOCKFILE"\nflock -n 9 || { echo \'Another managed game/Voobly launcher is using this game directory.\' >&2; exit 1; }\nHELPER="$BASE/tools/clear-directplay-conflict.sh"\nif [[ -x "$HELPER" ]]; then\n    # Force-start: always free port 47624 before launching.\n    "$HELPER" --force || echo "warning: port 47624 is still in use; continuing anyway." >&2\nfi\nensure_drive() {\n    local letter link\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ "$(readlink -f "$link" 2>/dev/null)" == "$(readlink -f "$GAME")" ]]; then\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ ! -e "$link" && ! -L "$link" ]]; then\n            ln -s -- "$GAME" "$link" || return 1\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    return 1\n}\nif [[ -n "$GAME_REL" ]]; then\n    TARGET="$GAME/$GAME_REL"\nelse\n    TARGET="$FIXED_TARGET"\n    DRIVE="$(ensure_drive || true)"\n    if [[ -n "$DRIVE" ]]; then\n        printf \'Game mapping: %s -> %s\\n\' "$DRIVE" "$GAME"\n    else\n        echo \'No spare drive letter; select the game through Z: in Voobly.\' >&2\n    fi\nfi\n[[ -f "$TARGET" ]] || { echo "Missing executable: $TARGET" >&2; exit 1; }\ncd "$GAME" || exit 1\nprintf \'Starting %s via %s without a time limit.\\nLog: %s\\n\' "$TITLE" "$ROUTE" "$LOG"\n"$WINE" "$TARGET" @ARGS@ "$@" 9>&- >"$LOG" 2>&1 &\nchild=$!\n# Sample process mappings to flag accidental fallback to the other emulator.\nsleep 1\nif ! python3 "$BASE/tools/audit-route.py" "$PREFIX" "$ROUTE" >>"$LOG" 2>&1; then\n    echo "Wrong emulator detected. Close the application; inspect $LOG" >&2\nfi\nwait "$child"\nrc=$?\nprintf \'@SLUG@_EXIT=%s\\nLog: %s\\n\' "$rc" "$LOG"\n[[ "$rc" -eq 0 ]] || tail -n 80 "$LOG"\nexit "$rc"\n'
 
 
 def make_launcher(slug, title, target, args, runner, prefix, source, drive, fex, rel='', marker=''):
