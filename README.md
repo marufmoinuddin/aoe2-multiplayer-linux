@@ -2,7 +2,7 @@
 
 An interactive, single-file installer that sets up the **classic** (original 1999/2000) Age of Empires II and **Voobly** for online multiplayer on Linux — without touching your system Wine, your existing game files, or anything outside your user directory.
 
-It works on both **x86_64** (native) and **ARM64**. On ARM64 you choose the emulator at startup — **FEX** or **Box64** — but both drive the same **Wine 10.0 amd64-wow64** runner against **one shared `win64` prefix** under `~/.local/share/aoe2-multiplayer-linux/`. That means one game setup, one Voobly install, one DirectPlay install, one state file — and you can switch emulators at any time just by rerunning the installer and picking the other route. Only the wrappers, launchers and the route audit are re-pinned to the selected emulator.
+It works on both **x86_64** (native) and **ARM64**. Every route uses the same **Wine 10.0 amd64-wow64** runner (32-bit games run through Wine's WoW64 layer; on x86_64 no 32-bit Linux runtime is needed) against **one shared `win64` prefix** under `~/.local/share/aoe2-multiplayer-linux/`. On ARM64 you choose the emulator at startup — **FEX** or **Box64**. That means one game setup, one Voobly install, one DirectPlay install, one state file — and you can switch emulators at any time just by rerunning the installer and picking the other route. Only the wrappers, launchers and the route audit are re-pinned to the selected emulator.
 
 > Use only with game files and installers you trust and are licensed to use. Wine is **not** a security sandbox.
 
@@ -43,7 +43,7 @@ The installer walks you through 8 stages:
 - Python **3.12+**
 - Internet access (Wine build, Winetricks, Voobly installer)
 - **x86_64** CPU, or **ARM64** with either [FEX-Emu](https://github.com/FEX-Emu/FEX) (`sudo dnf install fex-emu fex-emu-rootfs-fedora` — not the unrelated `fex` package) or [Box64](https://github.com/ptitSeb/box64) (`sudo dnf install box64`) installed
-- 32-bit runtime support (e.g. `glibc.i686` on Fedora / `libc6:i386` on Debian)
+- 64-bit Linux libraries for Wine. No 32-bit runtime is needed on x86_64: the installer uses Wine 10's WoW64 build (a true 32-bit x86 host still needs its distro's 32-bit runtime)
 - Helper tools: `cabextract`, `unzip`, `icoutils` (`wrestool`, `icotool`), `curl`, `sha256sum`, `sed`, `timeout` — the installer offers to install the first three for you
 - **Your own copies of:**
   - the original Age of Empires II: The Age of Kings + The Conquerors (with data files)

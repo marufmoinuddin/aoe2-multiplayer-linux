@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""AoE II Classic + Voobly installer: native x86, ARM64 FEX, or ARM64 Box64.
+"""AoE II Classic + Voobly installer: native 64-bit x86, ARM64 FEX, or ARM64 Box64.
 
-Prebuilt only. ARM64 users select FEX or Box64; both run Wine 10.0
-amd64-wow64 against ONE shared win64 prefix under
+Prebuilt only. Every route runs Wine 10.0 amd64-wow64 (WoW64 runs the 32-bit
+game natively on x86_64 and through FEX/Box64 on ARM64) against ONE shared
+win64 prefix under
 XDG_DATA_HOME/aoe2-multiplayer-linux (prefix, runner, tools, state and logs
 live directly there, and box64 is kept under translator/), so the emulator can
 be switched by rerunning and picking the other route. FEX stays system-provided.
@@ -22,12 +23,14 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
+import functools
 import hashlib
 import json
 import logging
 import os
 import platform
 import re
+import resource
 import shlex
 import shutil
 import signal
@@ -141,7 +144,37 @@ def stage(n, text):
     say('  ╰' + '─' * width + '╯', '1;36')
 
 
-def run(argv, env=None, cwd=None, timeout=180, check=True):
+def _nproc_cap(slack=512, ceiling=16384):
+    """A fork cap for Wine: enough for normal services, not for a crash loop.
+
+    RLIMIT_NPROC counts *threads* for the whole UID, so count tasks, not just
+    /proc/<pid> entries -- otherwise a desktop with many threads makes the cap
+    lower than the current count and Wine cannot fork at all.
+    Returns None when the cap would be unusable, so the caller skips limiting.
+    """
+    me = os.getuid()
+    current = 0
+    for proc in Path('/proc').glob('[0-9]*'):
+        try:
+            if proc.stat().st_uid != me:
+                continue
+            for line in (proc / 'status').read_text(errors='replace').splitlines():
+                if line.startswith('Threads:'):
+                    current += int(line.split()[1])
+                    break
+        except (OSError, ValueError, IndexError):
+            continue
+    cap = min(ceiling, current + slack)
+    try:
+        _, hard = resource.getrlimit(resource.RLIMIT_NPROC)
+        if hard != resource.RLIM_INFINITY:
+            cap = min(cap, hard)
+    except (OSError, ValueError):
+        pass
+    return cap if cap > current else None
+
+
+def run(argv, env=None, cwd=None, timeout=180, check=True, contain=False):
     argv = [str(x) for x in argv]
     logging.info('RUN %s cwd=%s', shlex.join(argv), cwd)
     if VERBOSE:
@@ -153,8 +186,17 @@ def run(argv, env=None, cwd=None, timeout=180, check=True):
     scratch_dir = DATA / 'logs'
     scratch_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile(mode='w+b', dir=scratch_dir) as output:
+        preexec = None
+        if contain:
+            # A crash-looping wineboot/services.exe can spawn until the host OOMs.
+            # RLIMIT_NPROC is per-UID but applies to forks by this child only, so
+            # it caps the loop without restricting the rest of the desktop.
+            cap = _nproc_cap()
+            if cap:
+                preexec = functools.partial(
+                    resource.setrlimit, resource.RLIMIT_NPROC, (cap, cap))
         proc = sp.Popen(argv, env=env, cwd=cwd, stdout=output, stderr=sp.STDOUT,
-                        start_new_session=True)
+                        start_new_session=True, preexec_fn=preexec)
         start = time.monotonic()
         label = shlex.join(argv)
         label = '…' + label[-44:] if len(label) > 45 else label
@@ -444,14 +486,20 @@ def configure_route():
         if route != 'native' or OPTIONS.emulator:
             raise RuntimeError('FEX/Box64 routes require an ARM64 host; use native on x86.')
     ROUTE = route
-    if route in ('fex', 'box64'):
-        PREFIX_ARCH = 'win64'
-        flavor = 'amd64-wow64'
-        WINE_SHA256 = ('aeebbbf239e548f0136f1cd72a2e109dd9a572a8f703da3c09fa40d74d5c255f')
-    else:
+    # Use the 64-bit WoW64 build on every 64-bit host. On x86_64 it runs natively
+    # (no emulator, no 32-bit Linux libraries); 32-bit Windows apps still run
+    # through Wine's WoW64 layer. Only a true 32-bit host needs the x86 build.
+    # The old native x86 build was the only route that needed a full 32-bit
+    # runtime, and a missing/mismatched one made wineboot's services crash-loop
+    # until the machine ran out of memory.
+    if machine in ('i386', 'i486', 'i586', 'i686', 'x86'):
         PREFIX_ARCH = 'win32'
         flavor = 'x86'
-        WINE_SHA256 = ('c5be273749f5c513b3edf7ad79d8214be558b80c67c6ca343d2f17fdcc30c2d2')
+        WINE_SHA256 = 'c5be273749f5c513b3edf7ad79d8214be558b80c67c6ca343d2f17fdcc30c2d2'
+    else:
+        PREFIX_ARCH = 'win64'
+        flavor = 'amd64-wow64'
+        WINE_SHA256 = 'aeebbbf239e548f0136f1cd72a2e109dd9a572a8f703da3c09fa40d74d5c255f'
     WINE_FLAVOR = flavor
     DATA = BASE_DATA
     CACHE = BASE_CACHE
@@ -854,7 +902,7 @@ def check_wine_version(wine, prefix, fex):
             'box64': 'Verify the native ARM64 Box64 package. "Error loading needed lib X" means the emulated '
                      'x86_64 library X is missing; the installer provisions libgcc_s automatically on the next '
                      'run, or provision x86_64 libraries with box64-bundle-x86-libs.sh. Do not reuse the FEX prefix.',
-            'native': 'Install your distro prebuilt 32-bit Linux runtime support (including graphics/audio).',
+            'native': 'Verify the 64-bit WoW64 runner can start (on x86_64 no 32-bit Linux libraries are needed).',
         }
         raise RuntimeError(hints[ROUTE] + '\n' + detail[-2500:])
     if not re.match(r'^wine-10\.0\b', version):
@@ -876,7 +924,7 @@ def create_prefix(wine, prefix, state, save):
         raise RuntimeError('Prefix directory is nonempty and is not a managed Wine prefix.')
     prefix.mkdir(parents=True, exist_ok=True)
     if fresh:
-        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300)
+        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300, contain=True)
         state['prefix_created'] = True; save()
     arch = prefix_arch(prefix)
     if arch is not None and arch != PREFIX_ARCH:
@@ -887,7 +935,7 @@ def create_prefix(wine, prefix, state, save):
     # behind while system32 is still empty. Repair it instead of failing forever.
     if not fresh and (arch is None or not prefix_components_ok(prefix)):
         say('The existing prefix is incomplete (an earlier run stopped during wineboot); repairing it ...', '33')
-        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300)
+        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300, contain=True)
         state['prefix_created'] = True; save()
         arch = prefix_arch(prefix)
         if arch is not None and arch != PREFIX_ARCH:
@@ -907,7 +955,7 @@ def create_prefix(wine, prefix, state, save):
             f'Rerun and answer "y" to "Replace the previous prefix/install?" (or delete {prefix} and rerun).')
     probe = windows32_dir(prefix) / 'cmd.exe'
     rc, text = run([wine, str(probe), '/d', '/c', 'echo WIN32_APP_OK'],
-                   env=wine_env(prefix), timeout=120, check=False)
+                   env=wine_env(prefix), timeout=120, check=False, contain=True)
     if rc or 'WIN32_APP_OK' not in text:
         raise RuntimeError('32-bit Windows execution failed in this prefix.\n' + text[-2000:])
     run([wine, 'reg', 'add', r'HKCU\Software\Wine', '/v', 'Version', '/d', 'win10', '/f'],
@@ -1339,6 +1387,10 @@ def main():
             f'stopping {previous} processes on it first.', '33')
         stop_route_processes(prefix)
 
+    existing_arch = prefix_arch(prefix)
+    if existing_arch not in (None, PREFIX_ARCH):
+        say(f'The existing prefix is {existing_arch}; this route needs {PREFIX_ARCH}, so it has to be replaced.', '33')
+
     # Already present for this prefix is reused by default; replacing is explicit.
     fresh = reuse_or_replace(prefix, statefile, ident, source)
     if fresh is not None:
@@ -1348,7 +1400,7 @@ def main():
     if found_arch not in (None, PREFIX_ARCH):
         raise RuntimeError(
             f'This prefix is {found_arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
-            'Rerun and answer "y" to "Replace the previous prefix/install?", or choose a new empty prefix.')
+            'Answer "y" to "Replace the previous prefix/install?", or choose a new empty prefix.')
 
     stage(2, 'Distribution, prebuilt emulator and helper preflight')
     fex = None
@@ -1356,7 +1408,7 @@ def main():
         fex = require_emulator()
         say(f'{ROUTE}: {fex} (explicit native ARM64 emulator)', '32')
     else:
-        say('Native x86 CPU: no emulator is used.', '32')
+        say(f'Native CPU: no emulator is used ({WINE_FLAVOR}).', '32')
     tools()
 
     stage(3, 'Install and verify the prebuilt Wine runner')
