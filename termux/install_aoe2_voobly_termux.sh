@@ -1429,7 +1429,12 @@ stage_voobly() {
     fi
     pe_machine "$found" >/dev/null || die "Installed Voobly is not a valid executable: $found"
     VOOBLY_EXE=$found; save_state
-    register_voobly_game || warn "Voobly may ask you to run its Game Diagnostic."
+    if register_voobly_game; then
+        # The registration may have moved a root age2_x1.exe.
+        AOC_REL="age2_x1/age2_x1.exe"; save_state
+    else
+        warn "Voobly may ask you to run its Game Diagnostic."
+    fi
     ok "Voobly: $VOOBLY_EXE"
 }
 

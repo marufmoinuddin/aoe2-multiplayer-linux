@@ -1139,6 +1139,7 @@ def register_voobly_game(wine, prefix, source, aoc_rel, drive):
         raise RuntimeError('Voobly registration failed: the DirectPlay Path key was not written.\n'
                            + outp[-1200:])
     say('Voobly will find the game on first launch (DirectPlay and game paths registered).', '32')
+    return canon_exe.relative_to(source).as_posix()
 
 
 def backup_game(source):
@@ -1659,12 +1660,14 @@ def main():
         run([wine, 'wineboot', '-u'], env=wine_env(prefix), timeout=300, check=False)
     drive, game_win = map_drive(wine, prefix, source, aoc_rel)
     state['game_drive'] = drive; save()
+    canon_rel = None
     try:
-        register_voobly_game(wine, prefix, source, aoc_rel, drive)
+        canon_rel = register_voobly_game(wine, prefix, source, aoc_rel, drive)
     except OSError as exc:
         raise RuntimeError(f'Could not prepare {source} for Voobly (is it writable?): {exc}') from exc
     aok_rel = str(aok[0].relative_to(source)).replace(os.sep, '/')
-    aoc_rel_posix = str(aoc_rel).replace(os.sep, '/')
+    # The registration may have moved a root age2_x1.exe, so launch the canonical copy.
+    aoc_rel_posix = canon_rel or str(aoc_rel).replace(os.sep, '/')
     launchers = {
         'aok': ('play-aok', 'Age of Empires II', '', ''),
         'aoc': ('play-aoe2', 'Age of Empires II: The Conquerors', '', '-nostartup'),
