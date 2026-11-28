@@ -1230,29 +1230,103 @@ vcrun2010_ready() {
     return 1
 }
 
-# Voobly's installer runs a bundled VC++ 2010 redistributable that hangs under
-# Wine. Install the runtime first; Voobly's own step then detects it and exits.
+vcrun2022_ready() {
+    local sys="$WINEPREFIX/drive_c/windows/syswow64" f
+    for f in msvcp140.dll vcruntime140.dll; do
+        [ -f "$sys/$f" ] || return 1
+    done
+}
+
+_winetricks_verb() {
+    timeout 1800 env WINE="$HANGOVER_BIN/wine" WINESERVER="$HANGOVER_BIN/wineserver" WINEPREFIX="$WINEPREFIX" \
+        WINE_BIN="$HANGOVER_BIN/wine" WINESERVER_BIN="$HANGOVER_BIN/wineserver" \
+        W_CACHE="$CACHE/xdg/winetricks" XDG_CACHE_HOME="$CACHE/xdg" \
+        bash "$WT" -q "$1" >>"$LOG" 2>&1
+}
+
+# Voobly's installer runs bundled VC++ 2010 and 2015-2022 redistributables that
+# hang under Wine. Install both first; Voobly's steps then detect and exit.
 ensure_vcrun() {
-    vcrun2010_ready && { ok "Visual C++ 2010 runtime already present."; return 0; }
     install_winetricks
     aoe_stop_wine
-    say "Installing Visual C++ 2010 (Voobly's bundled installer hangs under Wine) ..."
     local attempt rc=1 key
-    for attempt in 1 2 3; do
-        timeout 1800 env WINE="$HANGOVER_BIN/wine" WINESERVER="$HANGOVER_BIN/wineserver" WINEPREFIX="$WINEPREFIX" \
-            WINE_BIN="$HANGOVER_BIN/wine" WINESERVER_BIN="$HANGOVER_BIN/wineserver" \
-            W_CACHE="$CACHE/xdg/winetricks" XDG_CACHE_HOME="$CACHE/xdg" \
-            bash "$WT" -q vcrun2010 >>"$LOG" 2>&1
-        rc=$?
-        if [ "$rc" -eq 0 ] && vcrun2010_ready; then break; fi
-        [ "$attempt" -lt 3 ] && { warn "vcrun2010 attempt $attempt failed; retrying in $((5 * attempt))s"; sleep $((5 * attempt)); }
+    if ! vcrun2010_ready; then
+        say "Installing Visual C++ 2010 (Voobly's bundled installer hangs under Wine) ..."
+        for attempt in 1 2 3; do
+            _winetricks_verb vcrun2010; rc=$?
+            if [ "$rc" -eq 0 ] && vcrun2010_ready; then break; fi
+            [ "$attempt" -lt 3 ] && { warn "vcrun2010 attempt $attempt failed; retrying in $((5 * attempt))s"; sleep $((5 * attempt)); }
+        done
+        vcrun2010_ready || die "Visual C++ 2010 installation failed; Voobly would hang on its bundled step. See $LOG."
+        for key in 'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86' \
+                   'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86'; do
+            bounded 60 hwine reg add "$key" /v Installed /t REG_DWORD /d 1 /f >/dev/null 2>&1
+        done
+        ok "Visual C++ 2010 installed."
+    else
+        ok "Visual C++ 2010 runtime already present."
+    fi
+    if ! vcrun2022_ready; then
+        say "Installing Visual C++ 2015-2022 (Voobly also ships that redistributable) ..."
+        for attempt in 1 2 3; do
+            _winetricks_verb vcrun2022; rc=$?
+            if [ "$rc" -eq 0 ] && vcrun2022_ready; then break; fi
+            [ "$attempt" -lt 3 ] && { warn "vcrun2022 attempt $attempt failed; retrying in $((5 * attempt))s"; sleep $((5 * attempt)); }
+        done
+        vcrun2022_ready || die "Visual C++ 2015-2022 installation failed; Voobly may hang on its bundled step. See $LOG."
+        ok "Visual C++ 2015-2022 installed."
+    fi
+}
+
+# Voobly's Game Diagnostic checks <game>\age2_x1\age2_x1.exe, the language DLLs
+# in the game root, and the DirectPlay/Microsoft Games keys. Reproduce it so the
+# first Voobly launch finds the game without running the tool.
+register_voobly_game() {
+    local src="$GAME_DIR/$AOC_REL" canon="$GAME_DIR/age2_x1" exe="$canon/age2_x1.exe"
+    local f s key root_win k
+    [ -f "$src" ] || { warn "Voobly registration: missing $src"; return 1; }
+    mkdir -p "$canon" || return 1
+    if [ "$(cd "$(dirname "$src")" && pwd)" != "$(cd "$canon" && pwd)" ]; then
+        for f in "$(dirname "$src")"/*; do
+            [ -f "$f" ] || continue
+            [ "$(stat -c %s "$f" 2>/dev/null || echo 0)" -gt 67108864 ] && continue
+            [ -e "$canon/$(basename "$f")" ] || cp -f "$f" "$canon/" || warn "Could not copy $(basename "$f")"
+        done
+    fi
+    [ -f "$exe" ] || cp -f "$src" "$exe" || { warn "Could not create $exe"; return 1; }
+    if [ -f "$GAME_DIR/age2_x1.exe" ] && [ "$(readlink -f "$GAME_DIR/age2_x1.exe")" != "$(readlink -f "$exe")" ]; then
+        mv -f "$GAME_DIR/age2_x1.exe" "$GAME_DIR/age2_x1.exe.root-backup-$STAMP" &&
+            say "Voobly: moved the root age2_x1.exe aside."
+    fi
+    for f in language_x1.dll language_x1_p1.dll; do
+        [ -f "$GAME_DIR/$f" ] && continue
+        s="$(find "$GAME_DIR" -maxdepth 4 -iname "$f" -type f 2>/dev/null | head -n1)"
+        if [ -z "$s" ] && [ "$f" = language_x1_p1.dll ]; then
+            s="$(find "$WINEPREFIX/drive_c/Program Files (x86)/Voobly/gamedata" -maxdepth 4 -iname "$f" -type f 2>/dev/null | head -n1)"
+        fi
+        [ -n "$s" ] && cp -f "$s" "$GAME_DIR/$f" && say "Voobly: copied $f to the game root."
+        [ -f "$GAME_DIR/$f" ] || warn "Voobly: $f not found in the game root."
     done
-    vcrun2010_ready || die "Visual C++ 2010 installation failed; Voobly would hang on its bundled step. See $LOG."
-    for key in 'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86' \
-               'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86'; do
-        bounded 60 hwine reg add "$key" /v Installed /t REG_DWORD /d 1 /f >/dev/null 2>&1
+    root_win="$GAME_PATH"
+    [ "$GAME_PATH" = "Z:" ] && root_win="Z:${GAME_DIR//\//\\}"
+    local app='Age of Empires II - The Conquerors Expansion'
+    for key in 'HKLM\Software' 'HKLM\Software\Wow6432Node'; do
+        k="$key\\Microsoft\\DirectPlay\\Applications\\$app"
+        bounded 60 hwine reg add "$k" /v CommandLine /t REG_SZ /d Lobby /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v CurrentDirectory /t REG_SZ /d "$root_win" /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v File /t REG_SZ /d '\age2_x1.icd' /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v Guid /t REG_SZ /d '{5DE93F3F-FC90-4ee1-AE5A-63DAFA055950}' /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v Launcher /t REG_SZ /d '\age2_x1.Exe' /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v Path /t REG_SZ /d "$root_win\\AGE2_X1" /f >/dev/null 2>&1
+        k="$key\\Microsoft\\Microsoft Games\\Age of Empires II: The Conquerors Expansion\\1.0"
+        bounded 60 hwine reg add "$k" /v 'EXE Path' /t REG_SZ /d "$root_win" /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v Version /t REG_SZ /d 1.0C-VLY /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v VersionType /t REG_SZ /d RetailVersion /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v Zone /t REG_SZ /d 'http://www.voobly.com/games/view/Age-of-Empires-II-The-Conquerors' /f >/dev/null 2>&1
+        bounded 60 hwine reg add "$k" /v ReceivingFile /t REG_SZ /d '*' /f >/dev/null 2>&1
     done
-    ok "Visual C++ 2010 installed."
+    bounded 60 hwine reg add 'HKCU\Software\Microsoft\Microsoft Games\Age of Empires II: The Conquerors Expansion\1.0' /v 'Default Age Of Empires Multiplayer Service' /t REG_SZ /d 'Local (LAN) TCP/IP Connection' /f >/dev/null 2>&1
+    ok "Voobly will find the game on first launch (DirectPlay and game paths registered)."
 }
 
 stage_directplay() {
@@ -1355,6 +1429,7 @@ stage_voobly() {
     fi
     pe_machine "$found" >/dev/null || die "Installed Voobly is not a valid executable: $found"
     VOOBLY_EXE=$found; save_state
+    register_voobly_game || warn "Voobly may ask you to run its Game Diagnostic."
     ok "Voobly: $VOOBLY_EXE"
 }
 

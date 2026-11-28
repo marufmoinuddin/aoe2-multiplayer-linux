@@ -32,9 +32,9 @@ The installer walks you through 8 stages:
 2. **Preflight** — detects the CPU architecture, checks for FEX/Box64 on ARM64 (offering to install the emulator package), and offers to install missing helper packages (`cabextract`, `unzip`, `icoutils`, …) via your package manager.
 3. **Wine runner** — downloads a pinned **Wine 10.0 amd64-wow64** build (Kron4ek, SHA256-verified) into the shared workspace, then rewrites the two format strings that make `wineserver` keep its socket directory in `/tmp` (unwritable on Android) so it uses `<prefix>/.wine-srv-<uid>/` instead — the same behaviour upstream compiles in for `__ANDROID__`. Previously downloaded archives (including from older layouts) are reused, never re-downloaded. The emulated **x86_64 `libgcc_s.so.1`** that Wine's `ntdll.so` requires (Box64 does not wrap it and Fedora ships no x86_64 libraries) is provisioned from a pinned AlmaLinux 9 `libgcc` RPM, SHA256-verified and extracted user-locally into `x64libs/` — no sudo, no system changes. If compatible libraries are already present (e.g. from `box64-bundle-x86-libs.sh`), nothing is downloaded.
 4. **Shared win64 prefix** — creates (or reuses) the `win64` prefix used by both emulators and verifies 32-bit Windows execution works.
-5. **Game exposure** — maps your *existing* game directory (not a copy) to the first free Wine drive letter, with an optional full backup before Voobly's Game Diagnostics can patch it.
-6. **DirectPlay and Visual C++ 2010** — installs native DirectPlay DLLs and the `vcrun2010` runtime via a commit-pinned Winetricks. DirectPlay is required for multiplayer; `vcrun2010` is required by Voobly and stops its bundled VC++ installer from hanging under Wine.
-7. **Voobly + launchers** — runs the Voobly installer (or reuses an existing `voobly.exe`) and creates runner-pinned launchers and desktop menu entries with extracted icons.
+5. **Game exposure** — maps your *existing* game directory (not a copy) to the first free Wine drive letter, with an optional full backup before Voobly can patch it.
+6. **DirectPlay and Visual C++ runtimes** — installs native DirectPlay DLLs plus `vcrun2010` and `vcrun2022` via a commit-pinned Winetricks. DirectPlay is required for multiplayer; Voobly ships both VC++ redistributables and its bundled copies hang under Wine, so pre-installing them makes those steps skip.
+7. **Voobly, game registration + launchers** — runs the Voobly installer (or reuses an existing `voobly.exe`), places the game launcher at `<game>/age2_x1/age2_x1.exe`, copies `language_x1*.dll` to the game root, writes the DirectPlay/Microsoft Games keys, and creates runner-pinned launchers and menu entries. Voobly therefore recognises the game on first launch — no Game Diagnostics run needed.
 8. **Final checks** — offers visual smoke tests of AoK, Conquerors, and Voobly, then writes a machine-readable summary.
 
 ## Requirements
@@ -92,15 +92,22 @@ Everything lives directly under `~/.local/share/aoe2-multiplayer-linux/`:
 
 Your original game directory and system Wine installation are never replaced.
 
-## After installing — manual Voobly setup
+## After installing — Voobly setup
 
-1. Launch **Voobly**, run **Game Diagnostics**, and set:
-   - *Installation directory*: the drive letter mapped to your game folder (e.g. `E:\`)
-   - *Executable*: the full path to `age2_x1.exe`
-2. If Voobly doesn't list that drive, use `Z:` with the Unix path instead (e.g. `Z:/home/you/Games/Age of Empires II`).
-3. Let Game Diagnostics apply its supported patch (v1.5 RC) — don't import guessed CD keys.
-4. Room settings: **32-bit color, windowed mode, no virtual desktop**; the Conquerors launcher already passes `-nostartup`.
-5. Play a real two-player match, then back up the working prefix and game directory.
+The installer registers the game with DirectPlay and the Microsoft Games key
+(`age2_x1\age2_x1.exe`, `language_x1*.dll`, `Path`, `Launcher`, `EXE Path`,
+`Version`), so **Voobly finds it on first launch without running Game
+Diagnostics**. It places the launcher at `<game>/age2_x1/age2_x1.exe` (Voobly
+requires that exact directory) and moves a stray root `age2_x1.exe` aside as a
+backup.
+
+1. Launch **Voobly** — the Conquerors game should already be listed.
+2. Optional: let Voobly apply its supported patch (v1.5 RC) — don't import guessed CD keys.
+3. Room settings: **32-bit color, windowed mode, no virtual desktop**; the Conquerors launcher already passes `-nostartup`.
+4. Play a real two-player match, then back up the working prefix and game directory.
+
+If Voobly still reports the game as missing, run Game Diagnostics once; it
+should now pass every check and confirm the DirectPlay keys.
 
 ## Android (Termux)
 
@@ -207,7 +214,7 @@ launcher terminates whatever of yours is holding TCP/UDP 47624 (a leftover
 starts — no prompts. Inspect only with
 `~/.local/share/aoe2-multiplayer-linux/tools/clear-directplay-conflict.sh --check`.
 
-**Voobly setup stays on "Installing Visual C++ 2010".** Voobly runs its own bundled VC++ 2010 redistributable, which hangs under Wine. Stage 6 installs `vcrun2010` first (and writes the `…\VisualStudio\10.0\VC\VCRedist\x86\Installed` keys), after which Voobly's step is skipped or exits immediately. If you used an older version, rerun the installer; or in the prefix run `winetricks vcrun2010` before starting the Voobly setup again.
+**Voobly setup stays on "Installing Visual C++ 2010" (or 2015-2022).** Voobly runs its own bundled redistributables, which hang under Wine. Stage 6 installs `vcrun2010` and `vcrun2022` first (and writes the `…\VisualStudio\10.0\VC\VCRedist\x86\Installed` keys for 2010), after which Voobly's steps are skipped or exit immediately. If you used an older version, rerun the installer; or in the prefix run `winetricks vcrun2010` and `winetricks vcrun2022` before starting the Voobly setup again.
 
 **DirectPlay install fails with an archive.org error.** Winetricks fetches the
 Feb 2010 DirectX redist from a single web.archive.org snapshot that often returns

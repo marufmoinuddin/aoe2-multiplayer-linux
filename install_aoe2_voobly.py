@@ -92,6 +92,7 @@ DIRECTPLAY_FILES = ('dplayx.dll', 'dpnet.dll', 'dpnhpast.dll', 'dpwsockx.dll')
 # Wine. Installing the runtime first both satisfies Voobly's check and lets the
 # bundled copy detect the same version and exit immediately.
 VC2010_FILES = ('msvcr100.dll', 'msvcp100.dll')
+VC2022_FILES = ('msvcp140.dll', 'vcruntime140.dll')
 VC2010_KEYS = (
     r'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86',
     r'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86',
@@ -1025,6 +1026,121 @@ def map_drive(wine, prefix, source, aoc_rel):
     return 'Z:', win_path
 
 
+def _copy_missing(src, dst, label):
+    if dst.exists():
+        return False
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(src, dst)
+    say(f'Voobly: {label}: {src.name} -> {dst}', '2')
+    return True
+
+
+def register_voobly_game(wine, prefix, source, aoc_rel, drive):
+    """Make Voobly find the game on first launch, without its Game Diagnostic.
+
+    Voobly's diagnostic checks <game>\\age2_x1\\age2_x1.exe, language_x1.dll and
+    language_x1_p1.dll in the game root, then reads the DirectPlay application
+    and Microsoft Games keys. Reproduce exactly that.
+    """
+    source = Path(source)
+    src_exe = source / Path(aoc_rel)
+    canon_dir = source / 'age2_x1'
+    canon_exe = canon_dir / 'age2_x1.exe'
+    if not src_exe.is_file():
+        raise RuntimeError(f'Voobly registration: missing game executable {src_exe}')
+
+    # 1. Voobly insists on <game>\\age2_x1\\age2_x1.exe (and no root copy).
+    if src_exe.parent.resolve() != canon_dir.resolve():
+        canon_dir.mkdir(parents=True, exist_ok=True)
+        src_dir = src_exe.parent.resolve()
+        root_source = src_dir == source.resolve()
+        # From the game root copy only the launcher's own files, never the data.
+        allowed = None
+        if root_source:
+            allowed = {'age2_x1.exe', 'age2x1.exe', 'age.dll', 'dplayerx.dll', 'mcp.dll',
+                       'miniupnpc.dll', 'secdrv.sys', 'vooblynat2.dll', 'wndmode.dll',
+                       'anticheat2.dll', 'clcd16.dll', 'clcd32.dll', 'clokspl.exe',
+                       'drvmgt.dll', 'spectate.exe', '00000409.016', '00000409.256'}
+        for entry in sorted(src_dir.iterdir()):
+            if not entry.is_file():
+                continue
+            if allowed is not None and entry.name not in allowed:
+                continue
+            if entry.stat().st_size > 64 * 1024 * 1024:
+                continue
+            _copy_missing(entry, canon_dir / entry.name, 'game files')
+    if not canon_exe.is_file():
+        _copy_missing(src_exe, canon_exe, 'Conquerors launcher')
+    if not canon_exe.is_file():
+        raise RuntimeError(f'Voobly registration: could not create {canon_exe}')
+
+    root_exe = source / 'age2_x1.exe'
+    if root_exe.is_file() and root_exe.resolve() != canon_exe.resolve():
+        backup = source / f'age2_x1.exe.root-backup-{STAMP}'
+        root_exe.rename(backup)
+        say(f'Voobly: moved the root age2_x1.exe aside ({backup.name})', '33')
+
+    # 2. The language DLLs must be in the game root.
+    for name in ('language_x1.dll', 'language_x1_p1.dll'):
+        target = source / name
+        if target.is_file():
+            continue
+        found = next((p for p in (source / name, src_exe.parent / name) if p.is_file()), None)
+        if found is None:
+            found = next((p for p in find_ci(source, name) if p.is_file()), None)
+        if found is None and name == 'language_x1_p1.dll':
+            gamedata = prefix / 'drive_c' / 'Program Files (x86)' / 'Voobly' / 'gamedata'
+            found = next((p for p in find_ci(gamedata, name) if p.is_file()), None)
+        if found is None:
+            say(f'Voobly: {name} was not found; add it to {source} if Voobly reports it missing.', '33')
+            continue
+        _copy_missing(found, target, 'language files')
+
+    # 3. DirectPlay + Microsoft Games keys, in both registry views.
+    env = wine_env(prefix)
+    root_win = drive
+    if drive.upper() == 'Z:':
+        root_win = 'Z:' + str(source.resolve()).replace('/', '\\')
+    app = 'Age of Empires II - The Conquerors Expansion'
+    dp_values = {
+        'CommandLine': 'Lobby',
+        'CurrentDirectory': root_win,
+        'File': r'\age2_x1.icd',
+        'Guid': '{5DE93F3F-FC90-4ee1-AE5A-63DAFA055950}',
+        'Launcher': r'\age2_x1.Exe',
+        'Path': root_win + r'\AGE2_X1',
+    }
+    game_values = {
+        'EXE Path': root_win,
+        'Version': '1.0C-VLY',
+        'VersionType': 'RetailVersion',
+        'Zone': 'http://www.voobly.com/games/view/Age-of-Empires-II-The-Conquerors',
+        'ReceivingFile': '*',
+    }
+
+    def reg(key, name, value):
+        run([wine, 'reg', 'add', key, '/v', name, '/t', 'REG_SZ', '/d', str(value), '/f'],
+            env=env, check=False)
+
+    for base in (r'HKLM\Software', r'HKLM\Software\Wow6432Node'):
+        dp = base + r'\Microsoft\DirectPlay\Applications' + '\\' + app
+        gm = base + r'\Microsoft\Microsoft Games\Age of Empires II: The Conquerors Expansion\1.0'
+        for name, value in dp_values.items():
+            reg(dp, name, value)
+        for name, value in game_values.items():
+            reg(gm, name, value)
+    reg(r'HKCU\Software\Microsoft\Microsoft Games\Age of Empires II: The Conquerors Expansion\1.0',
+        'Default Age Of Empires Multiplayer Service', 'Local (LAN) TCP/IP Connection')
+
+    rc, outp = run([wine, 'reg', 'query',
+                    r'HKLM\Software\Wow6432Node\Microsoft\DirectPlay\Applications' + '\\' + app,
+                    '/v', 'Path'], env=env, check=False)
+    if rc != 0 or 'age2_x1' not in outp.lower():
+        raise RuntimeError('Voobly registration failed: the DirectPlay Path key was not written.\n'
+                           + outp[-1200:])
+    say('Voobly will find the game on first launch (DirectPlay and game paths registered).', '32')
+
+
 def backup_game(source):
     source = Path(source)
     target = source.with_name(source.name + f'.backup-{STAMP}')
@@ -1076,6 +1192,11 @@ def vcrun2010_ready(wine, prefix):
     return False
 
 
+def vcrun2022_ready(wine, prefix):
+    directory = windows32_dir(prefix)
+    return all((directory / n).is_file() for n in VC2022_FILES)
+
+
 def directplay_registered(wine, prefix):
     rc, text = run([wine, 'reg', 'query', r'HKCU\Software\Wine\DllOverrides'],
                    env=wine_env(prefix), check=False)
@@ -1124,8 +1245,8 @@ def install_components(wine, prefix, state, save):
                             'WINE_BIN': str(runner / 'bin' / 'wine'),
                             'WINESERVER_BIN': str(runner / 'bin' / 'wineserver')})
     if not vcrun2010_ready(wine, prefix):
-        say('Installing the Visual C++ 2010 runtime first: Voobly ships a bundled VC++ installer '
-            'that hangs under Wine, and its step is skipped once this runtime is present.')
+        say('Installing the Visual C++ 2010 runtime first: Voobly ships a bundled VC++ 2010 '
+            'installer that hangs under Wine, and its step is skipped once this runtime is present.')
         server = DATA / 'bin' / 'wineserver'
         run([server, '-k'], env=env, timeout=30, check=False)
         run([server, '-w'], env=env, timeout=45)
@@ -1150,6 +1271,22 @@ def install_components(wine, prefix, state, save):
             raise RuntimeError('Visual C++ 2010 verification failed: msvcr100.dll/msvcp100.dll '
                                'are missing or the Installed registry value is absent.')
         state['vcrun2010'] = True; save()
+
+    if not vcrun2022_ready(wine, prefix):
+        say('Installing the Visual C++ 2015-2022 runtime: Voobly also ships that redistributable.')
+        last = ''
+        for attempt in range(1, 4):
+            rc, text = run([wt, '-q', 'vcrun2022'], env=env, timeout=1800, check=False)
+            if rc == 0 and vcrun2022_ready(wine, prefix):
+                break
+            last = text[-1500:]
+            if attempt < 3:
+                say(f'  winetricks vcrun2022 attempt {attempt}/3 failed; retrying in {5 * attempt}s', '33')
+                time.sleep(5 * attempt)
+        else:
+            raise RuntimeError('winetricks vcrun2022 failed after 3 attempts; Voobly may hang on '
+                               'its bundled Visual C++ 2015-2022 step.\n' + last)
+        state['vcrun2022'] = True; save()
 
     rc, installed = run([wt, 'list-installed'], env=env, check=False)
     have = all((directory / n).is_file() and pe_machine(directory / n) == 0x14c for n in DIRECTPLAY_FILES)
@@ -1473,7 +1610,7 @@ def main():
             state['game_backup'] = str(backup)
             save()
 
-    stage(6, 'Install Visual C++ 2010 and native DirectPlay')
+    stage(6, 'Install Visual C++ runtimes and native DirectPlay')
     install_components(wine, prefix, state, save)
 
     stage(7, 'Install Voobly and create runner-pinned launchers')
@@ -1522,6 +1659,10 @@ def main():
         run([wine, 'wineboot', '-u'], env=wine_env(prefix), timeout=300, check=False)
     drive, game_win = map_drive(wine, prefix, source, aoc_rel)
     state['game_drive'] = drive; save()
+    try:
+        register_voobly_game(wine, prefix, source, aoc_rel, drive)
+    except OSError as exc:
+        raise RuntimeError(f'Could not prepare {source} for Voobly (is it writable?): {exc}') from exc
     aok_rel = str(aok[0].relative_to(source)).replace(os.sep, '/')
     aoc_rel_posix = str(aoc_rel).replace(os.sep, '/')
     launchers = {
@@ -1615,7 +1756,7 @@ def main():
         'voobly': str(voobly),
         'launchers': {k: str(v) for k, v in created.items()},
         'desktop_entries': entries,
-        'components': 'native DirectPlay + Visual C++ 2010 (vcrun2010)',
+        'components': 'native DirectPlay + Visual C++ 2010/2022',
         'port_47624_owners': (port[1].strip() or 'none') if shutil.which('ss') else 'ss unavailable',
         'application_checks': checks,
         'multiplayer_match': 'NOT AUTOMATICALLY VERIFIED',
