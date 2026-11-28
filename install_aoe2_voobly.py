@@ -23,14 +23,12 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import fcntl
-import functools
 import hashlib
 import json
 import logging
 import os
 import platform
 import re
-import resource
 import shlex
 import shutil
 import signal
@@ -144,37 +142,7 @@ def stage(n, text):
     say('  ╰' + '─' * width + '╯', '1;36')
 
 
-def _nproc_cap(slack=512, ceiling=16384):
-    """A fork cap for Wine: enough for normal services, not for a crash loop.
-
-    RLIMIT_NPROC counts *threads* for the whole UID, so count tasks, not just
-    /proc/<pid> entries -- otherwise a desktop with many threads makes the cap
-    lower than the current count and Wine cannot fork at all.
-    Returns None when the cap would be unusable, so the caller skips limiting.
-    """
-    me = os.getuid()
-    current = 0
-    for proc in Path('/proc').glob('[0-9]*'):
-        try:
-            if proc.stat().st_uid != me:
-                continue
-            for line in (proc / 'status').read_text(errors='replace').splitlines():
-                if line.startswith('Threads:'):
-                    current += int(line.split()[1])
-                    break
-        except (OSError, ValueError, IndexError):
-            continue
-    cap = min(ceiling, current + slack)
-    try:
-        _, hard = resource.getrlimit(resource.RLIMIT_NPROC)
-        if hard != resource.RLIM_INFINITY:
-            cap = min(cap, hard)
-    except (OSError, ValueError):
-        pass
-    return cap if cap > current else None
-
-
-def run(argv, env=None, cwd=None, timeout=180, check=True, contain=False):
+def run(argv, env=None, cwd=None, timeout=180, check=True):
     argv = [str(x) for x in argv]
     logging.info('RUN %s cwd=%s', shlex.join(argv), cwd)
     if VERBOSE:
@@ -186,17 +154,8 @@ def run(argv, env=None, cwd=None, timeout=180, check=True, contain=False):
     scratch_dir = DATA / 'logs'
     scratch_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryFile(mode='w+b', dir=scratch_dir) as output:
-        preexec = None
-        if contain:
-            # A crash-looping wineboot/services.exe can spawn until the host OOMs.
-            # RLIMIT_NPROC is per-UID but applies to forks by this child only, so
-            # it caps the loop without restricting the rest of the desktop.
-            cap = _nproc_cap()
-            if cap:
-                preexec = functools.partial(
-                    resource.setrlimit, resource.RLIMIT_NPROC, (cap, cap))
         proc = sp.Popen(argv, env=env, cwd=cwd, stdout=output, stderr=sp.STDOUT,
-                        start_new_session=True, preexec_fn=preexec)
+                        start_new_session=True)
         start = time.monotonic()
         label = shlex.join(argv)
         label = '…' + label[-44:] if len(label) > 45 else label
@@ -921,41 +880,64 @@ def prefix_components_ok(prefix):
 def create_prefix(wine, prefix, state, save):
     fresh = not (prefix / 'system.reg').exists()
     if fresh and prefix.exists() and any(prefix.iterdir()):
-        raise RuntimeError('Prefix directory is nonempty and is not a managed Wine prefix.')
+        # A failed wineboot can leave drive_c/dosdevices behind without system.reg.
+        managed = (str(prefix).startswith(str(DATA) + os.sep)
+                   or (prefix / 'drive_c').is_dir() or (prefix / 'dosdevices').is_dir())
+        if managed:
+            say(f'Removing the incomplete prefix: {prefix}', '33')
+            shutil.rmtree(prefix)
+        else:
+            raise RuntimeError('Prefix directory is nonempty and is not a managed Wine prefix.')
     prefix.mkdir(parents=True, exist_ok=True)
+
+    def wineboot():
+        # Keep Wine's errors (WINEDEBUG=-all would hide the reason a prefix failed).
+        rc, out = run([wine, 'wineboot', '--init'],
+                      env=wine_env(prefix, {'WINEDEBUG': 'err+all'}),
+                      timeout=300, check=False)
+        # wineboot can return before the server has flushed the registry.
+        server = DATA / 'bin' / 'wineserver'
+        if server.is_file():
+            run([str(server), '-w'], env=wine_env(prefix), timeout=60, check=False)
+        return rc, out
+
+    boot_rc, boot_out = 0, ''
     if fresh:
-        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300, contain=True)
+        boot_rc, boot_out = wineboot()
         state['prefix_created'] = True; save()
+
     arch = prefix_arch(prefix)
+    if arch is None or (arch == PREFIX_ARCH and not prefix_components_ok(prefix)):
+        say('The prefix is incomplete or unreadable; running wineboot again ...', '33')
+        boot_rc, boot_out = wineboot()
+        state['prefix_created'] = True; save()
+        arch = prefix_arch(prefix)
+
     if arch is not None and arch != PREFIX_ARCH:
         raise RuntimeError(
             f'This prefix is {arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
             'Choose a new empty prefix, or rerun and answer "y" to "Replace the previous prefix/install?".')
-    # A previous run that was interrupted (e.g. out of memory) can leave system.reg
-    # behind while system32 is still empty. Repair it instead of failing forever.
-    if not fresh and (arch is None or not prefix_components_ok(prefix)):
-        say('The existing prefix is incomplete (an earlier run stopped during wineboot); repairing it ...', '33')
-        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300, contain=True)
-        state['prefix_created'] = True; save()
-        arch = prefix_arch(prefix)
-        if arch is not None and arch != PREFIX_ARCH:
-            raise RuntimeError(
-                f'This prefix is {arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
-                'Choose a new empty prefix, or rerun and answer "y" to "Replace the previous prefix/install?".')
     if arch != PREFIX_ARCH:
+        reg = prefix / 'system.reg'
+        if reg.is_file():
+            reg_desc = (f'{reg} exists ({reg.stat().st_size} bytes); first bytes: '
+                        + reg.read_text(errors='replace')[:300].replace('\n', ' | '))
+        else:
+            reg_desc = f'{reg} does not exist'
         raise RuntimeError(
-            f'This prefix has no readable architecture ({arch!r}) after repair; it needs {PREFIX_ARCH}. '
-            'Rerun and answer "y" to "Replace the previous prefix/install?".')
+            f'Wine did not create a usable {PREFIX_ARCH} prefix (wineboot rc={boot_rc}). '
+            f'{reg_desc}\n--- wineboot output ---\n{boot_out[-2500:]}')
     broken = [n for n in ('cmd.exe', 'ntdll.dll', 'kernel32.dll')
               if not (windows32_dir(prefix) / n).is_file()
               or pe_machine(windows32_dir(prefix) / n) != 0x14c]
     if broken:
         raise RuntimeError(
             'Wine still cannot use this prefix: ' + ', '.join(broken) + ' are missing or not 32-bit. '
-            f'Rerun and answer "y" to "Replace the previous prefix/install?" (or delete {prefix} and rerun).')
+            f'Rerun and answer "y" to "Replace the previous prefix/install?" (or delete {prefix} and rerun).'
+            + (f'\n--- wineboot output ---\n{boot_out[-2000:]}' if boot_out else ''))
     probe = windows32_dir(prefix) / 'cmd.exe'
     rc, text = run([wine, str(probe), '/d', '/c', 'echo WIN32_APP_OK'],
-                   env=wine_env(prefix), timeout=120, check=False, contain=True)
+                   env=wine_env(prefix), timeout=120, check=False)
     if rc or 'WIN32_APP_OK' not in text:
         raise RuntimeError('32-bit Windows execution failed in this prefix.\n' + text[-2000:])
     run([wine, 'reg', 'add', r'HKCU\Software\Wine', '/v', 'Version', '/d', 'win10', '/f'],
