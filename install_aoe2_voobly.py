@@ -605,7 +605,7 @@ def ensure_box64_x64libs(runner):
             'box64-bundle-x86-libs.sh if that happens.', '33')
 
 
-def reuse_or_replace(prefix, statefile, ident, source):
+def reuse_or_replace(prefix, statefile, ident, source, default_replace=False):
     """Reuse an existing route installation by default, or replace it on request.
 
     Returns fresh state when a replacement was performed, else None.
@@ -618,7 +618,11 @@ def reuse_or_replace(prefix, statefile, ident, source):
         ('incomplete runner', runner_dir.exists() and not (runner_dir / '.complete').exists())) if present]
     if not existing: return None
     say('\nExisting installation for this prefix: ' + ', '.join(existing))
-    if not yes('Replace the previous prefix/install? The default reuses everything already present.', False):
+    if default_replace:
+        prompt = 'Replace the previous prefix/install? This route cannot reuse it, so replacing is the only option.'
+    else:
+        prompt = 'Replace the previous prefix/install? The default reuses everything already present.'
+    if not yes(prompt, default_replace):
         say('Reusing the existing installation; completed stages are skipped and '
             'nothing already present is re-downloaded.', '32')
         return None
@@ -1374,7 +1378,8 @@ def main():
         say(f'The existing prefix is {existing_arch}; this route needs {PREFIX_ARCH}, so it has to be replaced.', '33')
 
     # Already present for this prefix is reused by default; replacing is explicit.
-    fresh = reuse_or_replace(prefix, statefile, ident, source)
+    fresh = reuse_or_replace(prefix, statefile, ident, source,
+                             default_replace=existing_arch not in (None, PREFIX_ARCH))
     if fresh is not None:
         state = fresh
 
