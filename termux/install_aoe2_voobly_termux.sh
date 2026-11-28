@@ -735,9 +735,25 @@ case "$cmd" in
     d3d-gdi)
         aoe_d3d_gdi && aoe_say "Direct3D renderer: gdi (DirectDrawRenderer removed)." ;;
     aoe2|aoc)
-        # Standalone UserPatch 1.5/1.6: Voobly's anticheat2/age/vooblynat2 need the
+        # Standalone UserPatch 1.5/1.6: Voobly's anticheat2/NAT shims need the
         # Voobly client and crash when loaded directly. Keep hf_env's ddraw overrides.
-        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}anticheat2=d;age=d;vooblynat2=d"
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}anticheat2=d;vooblynat2=d"
+        ver=1.6
+        case "${1:-}" in
+            -v|--version) ver="${2:-$ver}"; shift 2 || shift ;;
+            1.5|1.6) ver="$1"; shift ;;
+        esac
+        dm="${GAME_DIR}/Voobly Mods/AOC/Data Mods/v$ver Game Data"
+        if [ -f "$dm/age2_x1.xml" ]; then
+            ln -sfn "$dm" "${GAME_DIR}/v$ver Game Data" 2>/dev/null || :
+            ln -sfn "$dm" "${GAME_DIR}/${AOC_REL%/age2_x1.exe}/v$ver Game Data" 2>/dev/null || :
+            sed -E 's#<path>[^<]*</path>#<path>v'"$ver"' Game Data</path>#' "$dm/age2_x1.xml" > "${GAME_DIR}/age2_x1.xml.tmp" \
+                && mv -f "${GAME_DIR}/age2_x1.xml.tmp" "${GAME_DIR}/age2_x1.xml" \
+                && cp -f "${GAME_DIR}/age2_x1.xml" "${GAME_DIR}/${AOC_REL%/age2_x1.exe}/age2_x1.xml" 2>/dev/null || :
+            aoe_say "AoE II data: v$ver"
+        else
+            aoe_warn "v$ver game data not found: $dm"
+        fi
         game_launch aoe2 "$AOC_REL" "$@" ;;
     aok)          game_launch aok "$AOK_REL" "$@" ;;
     mount-game)
