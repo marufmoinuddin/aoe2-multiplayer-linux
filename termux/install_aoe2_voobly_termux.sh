@@ -1216,6 +1216,45 @@ seed_redist() {
     ok "$DIRECTX_NAME (SHA256 verified)"
 }
 
+vcrun2010_ready() {
+    local sys="$WINEPREFIX/drive_c/windows/syswow64" f key out
+    for f in msvcr100.dll msvcp100.dll; do
+        [ -f "$sys/$f" ] || return 1
+    done
+    # A 32-bit redist in a win64 prefix writes to Wow6432Node; check both views.
+    for key in 'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86' \
+               'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86'; do
+        out="$(bounded 60 hwine reg query "$key" /v Installed 2>/dev/null)"
+        printf '%s\n' "$out" | grep -Eiq '(0x0*1|dword:0*1)' && return 0
+    done
+    return 1
+}
+
+# Voobly's installer runs a bundled VC++ 2010 redistributable that hangs under
+# Wine. Install the runtime first; Voobly's own step then detects it and exits.
+ensure_vcrun() {
+    vcrun2010_ready && { ok "Visual C++ 2010 runtime already present."; return 0; }
+    install_winetricks
+    aoe_stop_wine
+    say "Installing Visual C++ 2010 (Voobly's bundled installer hangs under Wine) ..."
+    local attempt rc=1 key
+    for attempt in 1 2 3; do
+        timeout 1800 env WINE="$HANGOVER_BIN/wine" WINESERVER="$HANGOVER_BIN/wineserver" WINEPREFIX="$WINEPREFIX" \
+            WINE_BIN="$HANGOVER_BIN/wine" WINESERVER_BIN="$HANGOVER_BIN/wineserver" \
+            W_CACHE="$CACHE/xdg/winetricks" XDG_CACHE_HOME="$CACHE/xdg" \
+            bash "$WT" -q vcrun2010 >>"$LOG" 2>&1
+        rc=$?
+        if [ "$rc" -eq 0 ] && vcrun2010_ready; then break; fi
+        [ "$attempt" -lt 3 ] && { warn "vcrun2010 attempt $attempt failed; retrying in $((5 * attempt))s"; sleep $((5 * attempt)); }
+    done
+    vcrun2010_ready || die "Visual C++ 2010 installation failed; Voobly would hang on its bundled step. See $LOG."
+    for key in 'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86' \
+               'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86'; do
+        bounded 60 hwine reg add "$key" /v Installed /t REG_DWORD /d 1 /f >/dev/null 2>&1
+    done
+    ok "Visual C++ 2010 installed."
+}
+
 stage_directplay() {
     stage 5 "Native DirectPlay"
     if [ "$NO_DIRECTPLAY" = 1 ]; then
@@ -1257,6 +1296,7 @@ stage_directplay() {
 
 stage_voobly() {
     stage 6 "Install Voobly"
+    ensure_vcrun
     local found="" setup="" g
     if [ -n "${VOOBLY_EXE:-}" ] && [ -f "$VOOBLY_EXE" ]; then found=$VOOBLY_EXE
     else found="$(find_ci "$WINEPREFIX/drive_c" voobly.exe 8)"; fi

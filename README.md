@@ -33,7 +33,7 @@ The installer walks you through 8 stages:
 3. **Wine runner** — downloads a pinned **Wine 10.0 amd64-wow64** build (Kron4ek, SHA256-verified) into the shared workspace, then rewrites the two format strings that make `wineserver` keep its socket directory in `/tmp` (unwritable on Android) so it uses `<prefix>/.wine-srv-<uid>/` instead — the same behaviour upstream compiles in for `__ANDROID__`. Previously downloaded archives (including from older layouts) are reused, never re-downloaded. The emulated **x86_64 `libgcc_s.so.1`** that Wine's `ntdll.so` requires (Box64 does not wrap it and Fedora ships no x86_64 libraries) is provisioned from a pinned AlmaLinux 9 `libgcc` RPM, SHA256-verified and extracted user-locally into `x64libs/` — no sudo, no system changes. If compatible libraries are already present (e.g. from `box64-bundle-x86-libs.sh`), nothing is downloaded.
 4. **Shared win64 prefix** — creates (or reuses) the `win64` prefix used by both emulators and verifies 32-bit Windows execution works.
 5. **Game exposure** — maps your *existing* game directory (not a copy) to the first free Wine drive letter, with an optional full backup before Voobly's Game Diagnostics can patch it.
-6. **DirectPlay** — installs native DirectPlay DLLs via a commit-pinned Winetricks (required for multiplayer).
+6. **DirectPlay and Visual C++ 2010** — installs native DirectPlay DLLs and the `vcrun2010` runtime via a commit-pinned Winetricks. DirectPlay is required for multiplayer; `vcrun2010` is required by Voobly and stops its bundled VC++ installer from hanging under Wine.
 7. **Voobly + launchers** — runs the Voobly installer (or reuses an existing `voobly.exe`) and creates runner-pinned launchers and desktop menu entries with extracted icons.
 8. **Final checks** — offers visual smoke tests of AoK, Conquerors, and Voobly, then writes a machine-readable summary.
 
@@ -206,6 +206,8 @@ launcher terminates whatever of yours is holding TCP/UDP 47624 (a leftover
 `dplaysvr.exe` and, if the socket survives, this prefix's `wineserver`) and then
 starts — no prompts. Inspect only with
 `~/.local/share/aoe2-multiplayer-linux/tools/clear-directplay-conflict.sh --check`.
+
+**Voobly setup stays on "Installing Visual C++ 2010".** Voobly runs its own bundled VC++ 2010 redistributable, which hangs under Wine. Stage 6 installs `vcrun2010` first (and writes the `…\VisualStudio\10.0\VC\VCRedist\x86\Installed` keys), after which Voobly's step is skipped or exits immediately. If you used an older version, rerun the installer; or in the prefix run `winetricks vcrun2010` before starting the Voobly setup again.
 
 **DirectPlay install fails with an archive.org error.** Winetricks fetches the
 Feb 2010 DirectX redist from a single web.archive.org snapshot that often returns

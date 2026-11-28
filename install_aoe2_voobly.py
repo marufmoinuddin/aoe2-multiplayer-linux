@@ -88,6 +88,14 @@ EMULATOR = None
 OPTIONS = None
 VERBOSE = False
 DIRECTPLAY_FILES = ('dplayx.dll', 'dpnet.dll', 'dpnhpast.dll', 'dpwsockx.dll')
+# Voobly's installer runs a bundled VC++ 2010 redistributable that hangs under
+# Wine. Installing the runtime first both satisfies Voobly's check and lets the
+# bundled copy detect the same version and exit immediately.
+VC2010_FILES = ('msvcr100.dll', 'msvcp100.dll')
+VC2010_KEYS = (
+    r'HKLM\Software\Microsoft\VisualStudio\10.0\VC\VCRedist\x86',
+    r'HKLM\Software\Wow6432Node\Microsoft\VisualStudio\10.0\VC\VCRedist\x86',
+)
 # Winetricks' directplay verb needs the Feb 2010 DirectX redist, which it fetches
 # from a single web.archive.org snapshot that often returns 503/404. We seed its
 # cache from mirrors first (same pinned SHA256 as winetricks) and retry.
@@ -1055,6 +1063,19 @@ def install_winetricks():
     return wt
 
 
+def vcrun2010_ready(wine, prefix):
+    directory = windows32_dir(prefix)
+    if not all((directory / n).is_file() for n in VC2010_FILES):
+        return False
+    # A 32-bit redist in a win64 prefix writes to Wow6432Node; check both views.
+    for key in VC2010_KEYS:
+        rc, text = run([wine, 'reg', 'query', key, '/v', 'Installed'],
+                       env=wine_env(prefix), check=False)
+        if rc == 0 and re.search(r'(?:0x0*1|dword:\s*0*1)\b', text, re.I):
+            return True
+    return False
+
+
 def directplay_registered(wine, prefix):
     rc, text = run([wine, 'reg', 'query', r'HKCU\Software\Wine\DllOverrides'],
                    env=wine_env(prefix), check=False)
@@ -1102,6 +1123,34 @@ def install_components(wine, prefix, state, save):
                             'XDG_CACHE_HOME': str(CACHE / 'xdg'),
                             'WINE_BIN': str(runner / 'bin' / 'wine'),
                             'WINESERVER_BIN': str(runner / 'bin' / 'wineserver')})
+    if not vcrun2010_ready(wine, prefix):
+        say('Installing the Visual C++ 2010 runtime first: Voobly ships a bundled VC++ installer '
+            'that hangs under Wine, and its step is skipped once this runtime is present.')
+        server = DATA / 'bin' / 'wineserver'
+        run([server, '-k'], env=env, timeout=30, check=False)
+        run([server, '-w'], env=env, timeout=45)
+        last = ''
+        for attempt in range(1, 4):
+            rc, text = run([wt, '-q', 'vcrun2010'], env=env, timeout=1800, check=False)
+            if rc == 0 and vcrun2010_ready(wine, prefix):
+                break
+            last = text[-1500:]
+            if attempt < 3:
+                say(f'  winetricks vcrun2010 attempt {attempt}/3 failed; retrying in {5 * attempt}s', '33')
+                time.sleep(5 * attempt)
+        else:
+            raise RuntimeError(
+                'winetricks vcrun2010 failed after 3 attempts; Voobly would hang on its bundled '
+                'VC++ 2010 step.\n' + last)
+        # Some installers only consult these keys, so make the detection explicit.
+        for key in VC2010_KEYS:
+            run([wine, 'reg', 'add', key, '/v', 'Installed', '/t', 'REG_DWORD', '/d', '1', '/f'],
+                env=env, check=False)
+        if not vcrun2010_ready(wine, prefix):
+            raise RuntimeError('Visual C++ 2010 verification failed: msvcr100.dll/msvcp100.dll '
+                               'are missing or the Installed registry value is absent.')
+        state['vcrun2010'] = True; save()
+
     rc, installed = run([wt, 'list-installed'], env=env, check=False)
     have = all((directory / n).is_file() and pe_machine(directory / n) == 0x14c for n in DIRECTPLAY_FILES)
     ready = have and rc == 0 and 'directplay' in installed.splitlines() and directplay_registered(wine, prefix)
@@ -1424,7 +1473,7 @@ def main():
             state['game_backup'] = str(backup)
             save()
 
-    stage(6, 'Install native DirectPlay')
+    stage(6, 'Install Visual C++ 2010 and native DirectPlay')
     install_components(wine, prefix, state, save)
 
     stage(7, 'Install Voobly and create runner-pinned launchers')
@@ -1566,7 +1615,7 @@ def main():
         'voobly': str(voobly),
         'launchers': {k: str(v) for k, v in created.items()},
         'desktop_entries': entries,
-        'components': 'native DirectPlay',
+        'components': 'native DirectPlay + Visual C++ 2010 (vcrun2010)',
         'port_47624_owners': (port[1].strip() or 'none') if shutil.which('ss') else 'ss unavailable',
         'application_checks': checks,
         'multiplayer_match': 'NOT AUTOMATICALLY VERIFIED',
