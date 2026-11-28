@@ -166,6 +166,14 @@ aoe_say()  { printf '%s\n' "$*"; }
 aoe_warn() { printf 'warning: %s\n' "$*" >&2; }
 
 # bounded SECONDS CMD... : run a command or function with a hard time limit.
+# Kill a process and every descendant (children first). Works for backgrounded
+# shell functions too, which `setsid` cannot execute.
+_aoe_kill_tree() {
+    local p
+    for p in $(pgrep -P "$1" 2>/dev/null); do _aoe_kill_tree "$p"; done
+    kill -KILL "$1" 2>/dev/null
+}
+
 bounded() {
     local secs=$1 pid i; shift
     "$@" &
@@ -174,7 +182,8 @@ bounded() {
         kill -0 "$pid" 2>/dev/null || { wait "$pid"; return $?; }
         sleep 0.5
     done
-    kill -KILL "$pid" 2>/dev/null
+    # wineboot/wineserver children otherwise survive and keep running.
+    _aoe_kill_tree "$pid"
     wait "$pid" 2>/dev/null
     return 124
 }
@@ -265,6 +274,7 @@ aoe_desktop_configure() {
         current=$(aoe_reg_sz "$key" Desktop) || current=""
         if [ "$current" != "$name" ]; then
             aoe_warn 'Desktop selection was changed outside this launcher; saved settings were not restored.'
+            rm -f -- "$backup"   # do not warn again on every launch
             return 0
         fi
         aoe_reg_restore "$key" Desktop "$VD_HAS_DESKTOP" "$VD_OLD_DESKTOP" || return 1
@@ -370,8 +380,8 @@ aoe_stop_wine() {
     local pid pids i
     (
         cd "$WINEPREFIX" 2>/dev/null || exit 0
-        bounded 20 hwineserver -k >/dev/null 2>&1
-        bounded 20 hwineserver -w >/dev/null 2>&1
+        bounded 10 hwineserver -k >/dev/null 2>&1
+        bounded 12 hwineserver -w >/dev/null 2>&1
     )
     for i in 1 2 3; do
         pids=$(hf_wine_pids)
@@ -534,7 +544,7 @@ x11_ready() {
 aoe_display() {
     export XDG_RUNTIME_DIR="${TMPDIR:-$PREFIX/tmp}"
     export DISPLAY=:0
-    if ! pgrep -f 'app_process / com.termux.x11' >/dev/null 2>&1; then
+    if ! pgrep -f 'com\.termux\.x11' >/dev/null 2>&1; then
         aoe_say "Starting Termux:X11 ..."
         command -v termux-x11 >/dev/null 2>&1 || { aoe_warn "termux-x11 command missing (pkg install termux-x11-nightly)."; return 1; }
         (termux-x11 :0 >/dev/null 2>&1 &)
@@ -652,9 +662,13 @@ Usage: aoe2-voobly <command> [game arguments]
 EOF
 }
 
-win_of() {   # Windows path of a Unix path inside drive_c
-    local rel=${1#"$WINEPREFIX/drive_c/"}
-    printf 'C:\\%s' "${rel//\//\\}"
+win_of() {   # Windows path of a Unix path (drive_c -> C:, anything else -> Z:)
+    local p=$1 rel
+    case "$p" in
+        "$WINEPREFIX"/drive_c/*)
+            rel=${p#"$WINEPREFIX"/drive_c/}; printf 'C:\\%s' "${rel//\//\\}" ;;
+        *) printf 'Z:%s' "${p//\//\\}" ;;
+    esac
 }
 
 launch() {   # launch LABEL WORKDIR wine-args...
@@ -693,17 +707,13 @@ launch() {   # launch LABEL WORKDIR wine-args...
     exit "$rc"
 }
 
-# The game launcher lives in a subfolder but loads DLLs from the game root, so it is
-# started from <drive>:\ (Windows working directory) via cmd's `start /wait`.
+# launch() already cd's into the game folder, so Wine's working directory is the
+# mapped drive root and the launcher finds its DLLs there. Calling wine directly
+# avoids cmd's `start` quoting, which breaks on spaces in the path or arguments.
 game_launch() {   # game_launch LABEL REL_EXE [args...]
-    local label=$1 rel=$2 relw win cmdline; shift 2
+    local label=$1 rel=$2; shift 2
     [ -f "$GAME_DIR/$rel" ] || { aoe_warn "Missing executable: $GAME_DIR/$rel  (rerun the installer)"; exit 1; }
-    relw=${rel//\//\\}
-    win="$GAME_PATH\\$relw"
-    cmdline="cd /d $GAME_PATH\\ && start \"\" /wait $win${*:+ $*}"
-    # No explorer here: it rewrites the /d /c switches. The virtual desktop comes from
-    # the registry settings applied in launch().
-    launch "$label" "$GAME_DIR" 'C:\windows\system32\cmd.exe' /d /c "$cmdline"
+    launch "$label" "$GAME_DIR" "$GAME_DIR/$rel" "$@"
 }
 
 cmd=${1:-help}; [ $# -gt 0 ] && shift
@@ -1018,9 +1028,12 @@ location_copy() {   # copy the game into Termux storage; 0 = success
     case "$dest/" in "$src"/*) warn "The copy cannot be inside the original folder."; return 1 ;; esac
     case "$src/" in "$dest"/*) warn "The copy cannot contain the original folder."; return 1 ;; esac
     case "$dest/" in "$WINEPREFIX"/*) warn "The copy cannot be inside the Wine prefix."; return 1 ;; esac
-    in_private_storage "$dest" || warn "$dest is not in Termux's private storage; executables may not work there."
+    if ! in_private_storage "$dest"; then
+        warn "$dest is not in Termux's private storage; executables may not work there."
+        yes_no "Use it anyway?" n || return 1
+    fi
 
-    if [ -n "$(find_ci "$dest" age2_x1.exe 3)" ] || [ -n "$(find_ci "$dest" age2x1.exe 3)" ]; then
+    if [ -n "$(find_ci "$dest" age2_x1.exe 6)" ] || [ -n "$(find_ci "$dest" age2x1.exe 6)" ]; then
         if yes_no "A game copy already exists in $dest. Use it as it is (no copying)?" y; then
             GAME_ORIG=$src; GAME_SRC=""; GAME_DIR=$dest; GAME_MODE=copy
             ok "Using the existing copy: $dest"
@@ -1116,8 +1129,8 @@ stage_game() {
     case "$GAME_DIR/" in "$WINEPREFIX"/*) die "The game folder must not be inside the Wine prefix." ;; esac
     case "$WINEPREFIX/" in "$GAME_DIR"/*) die "The Wine prefix must not be inside the game folder." ;; esac
 
-    aok="$(find_ci "$GAME_DIR" age2.exe 3)"; [ -n "$aok" ] || aok="$(find_ci "$GAME_DIR" empires2.exe 3)"
-    aoc="$(find_ci "$GAME_DIR" age2_x1.exe 3)"; [ -n "$aoc" ] || aoc="$(find_ci "$GAME_DIR" age2x1.exe 3)"
+    aok="$(find_ci "$GAME_DIR" age2.exe 6)"; [ -n "$aok" ] || aok="$(find_ci "$GAME_DIR" empires2.exe 6)"
+    aoc="$(find_ci "$GAME_DIR" age2_x1.exe 6)"; [ -n "$aoc" ] || aoc="$(find_ci "$GAME_DIR" age2x1.exe 6)"
     [ -n "$aok" ] && [ -n "$aoc" ] ||
         die "Need empires2.exe (or age2.exe) AND age2_x1.exe (or age2x1.exe) in $GAME_DIR (original Age of Kings + Conquerors)."
     [ "$(pe_machine "$aok")" = i386 ] && [ "$(pe_machine "$aoc")" = i386 ] ||
@@ -1150,7 +1163,7 @@ stage_game() {
         local need free target="$GAME_DIR.backup-$STAMP"
         [ "$GAME_MODE" = bind ] && target="$GAME_ORIG.backup-$STAMP"
         need=$(du -sk "$GAME_DIR" 2>/dev/null | cut -f1)
-        free=$(df -Pk "$HOME" 2>/dev/null | awk 'NR==2{print $4}')
+        free=$(df -Pk "$(dirname "$target")" 2>/dev/null | awk 'NR==2{print $4}')
         if [ -n "$need" ] && [ -n "$free" ] && [ "$free" -gt $((need + 524288)) ]; then
             cp -a "$GAME_DIR" "$target" && ok "Backup: $target"
         else
@@ -1177,12 +1190,8 @@ install_winetricks() {
     local sha url
     sha="$(curl -fsSL https://api.github.com/repos/Winetricks/winetricks/commits/master 2>/dev/null |
            sed -n 's/^[[:space:]]*"sha": *"\([0-9a-f]\{40\}\)".*/\1/p' | head -n1)"
-    if [ -n "$sha" ]; then
-        url="https://raw.githubusercontent.com/Winetricks/winetricks/$sha/src/winetricks"
-    else
-        warn "Could not resolve a winetricks commit; using the master branch."
-        url="https://raw.githubusercontent.com/Winetricks/winetricks/master/src/winetricks"
-    fi
+    [ -n "$sha" ] || die "Could not resolve a pinned winetricks commit from GitHub; check the network and rerun."
+    url="https://raw.githubusercontent.com/Winetricks/winetricks/$sha/src/winetricks"
     curl -fsSL "$url" -o "$WT.part" || die "Could not download winetricks."
     bash -n "$WT.part" || die "Downloaded winetricks is not valid shell."
     chmod 755 "$WT.part"; mv "$WT.part" "$WT"
@@ -1229,7 +1238,8 @@ stage_directplay() {
     for attempt in 1 2 3; do
         say "winetricks directplay (attempt $attempt/3, several minutes; output goes to the log) ..."
         timeout 1800 env WINE="$HANGOVER_BIN/wine" WINESERVER="$HANGOVER_BIN/wineserver" WINEPREFIX="$WINEPREFIX" \
-            WINETRICKS_CACHE="$CACHE/winetricks" XDG_CACHE_HOME="$CACHE/xdg" \
+            WINE_BIN="$HANGOVER_BIN/wine" WINESERVER_BIN="$HANGOVER_BIN/wineserver" \
+            W_CACHE="$CACHE/xdg/winetricks" XDG_CACHE_HOME="$CACHE/xdg" \
             bash "$WT" -q directplay >>"$LOG" 2>&1
         rc=$?
         [ "$rc" -eq 0 ] && break
@@ -1285,7 +1295,7 @@ stage_voobly() {
         for attempt in 1 2; do
             say "Running the Voobly installer (attempt $attempt/2) ..."
             : >"$ilog"
-            ( cd "$stagedir" && hwine "$staged" ) >>"$ilog" 2>&1; rc=$?
+            ( cd "$stagedir" && bounded 1800 hwine "$staged" ) >>"$ilog" 2>&1; rc=$?
             bounded 60 hwineserver -w >>"$LOG" 2>&1
             found="$(find_ci "$WINEPREFIX/drive_c" voobly.exe 8)"
             [ -n "$found" ] && break

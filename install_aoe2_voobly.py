@@ -480,9 +480,19 @@ def configure_route():
     WINE_URL = f'https://github.com/Kron4ek/Wine-Builds/releases/download/{WINE_VERSION}/{WINE_ARCHIVE}'
 
 
+def _which_first(candidates):
+    for candidate in candidates:
+        found = shutil.which(candidate)
+        if found:
+            return found
+    return None
+
+
 def require_emulator():
     if ROUTE == 'native': return None
     name = 'FEX' if ROUTE == 'fex' else 'box64'
+    # FEX renamed its binary to `FEX`; distro packages still ship FEXInterpreter/FEXLoader.
+    candidates = ('FEX', 'FEXInterpreter', 'FEXLoader') if ROUTE == 'fex' else ('box64',)
     local = TRANSLATOR / 'box64' if ROUTE == 'box64' else None
     supplied = OPTIONS.emulator
     if supplied:
@@ -490,11 +500,11 @@ def require_emulator():
     elif local and local.is_file():
         found = local
     else:
-        found = shutil.which(name)
+        found = _which_first(candidates)
         if not found:
             install_packages(['fex-emu' if ROUTE == 'fex' else 'box64'],
                              f'{name} is required for the selected route.')
-            found = shutil.which(name)
+            found = _which_first(candidates)
     if not found or not Path(found).is_file() or not os.access(found, os.X_OK):
         raise RuntimeError(f'{name} executable missing. Install a prebuilt package or use --emulator /absolute/path.')
     resolved = Path(found).resolve()
@@ -597,7 +607,8 @@ def reuse_or_replace(prefix, statefile, ident, source):
     existing = [label for label, present in (
         ('prefix', (prefix / 'system.reg').is_file()),
         ('state', statefile.is_file()),
-        ('runner', (runner_dir / '.complete').is_file())) if present]
+        ('runner', (runner_dir / '.complete').is_file()),
+        ('incomplete runner', runner_dir.exists() and not (runner_dir / '.complete').exists())) if present]
     if not existing: return None
     say('\nExisting installation for this prefix: ' + ', '.join(existing))
     if not yes('Replace the previous prefix/install? The default reuses everything already present.', False):
@@ -802,7 +813,6 @@ def runner_path():
 
 def install_runner():
     runner = runner_path()
-    wine = runner / 'bin/wine'
     if not (runner / '.complete').exists():
         archive = cached_wine_archive() or download(WINE_URL, CACHE / WINE_ARCHIVE, WINE_SHA256)
         runner.parent.mkdir(parents=True, exist_ok=True)
@@ -811,7 +821,10 @@ def install_runner():
             with tarfile.open(archive) as tar: safe_extract(tar, tmp)
             candidates = list(tmp.glob('*/bin/wine')) or list(tmp.glob('bin/wine'))
             if len(candidates) != 1: raise RuntimeError('Runner must contain exactly one bin/wine.')
-            if runner.exists(): raise RuntimeError(f'Incomplete runner exists: {runner}; inspect it first.')
+            if runner.exists():
+                # No .complete marker, so this is a half-extracted runner: safe to replace.
+                say(f'Removing incomplete runner: {runner}', '33')
+                shutil.rmtree(runner)
             shutil.move(str(candidates[0].parent.parent), runner)
         atomic(runner / '.complete', json.dumps({'version': WINE_VERSION, 'sha256': WINE_SHA256}))
     expected = 62 if WINE_FLAVOR == 'amd64-wow64' else 3
@@ -844,9 +857,17 @@ def check_wine_version(wine, prefix, fex):
             'native': 'Install your distro prebuilt 32-bit Linux runtime support (including graphics/audio).',
         }
         raise RuntimeError(hints[ROUTE] + '\n' + detail[-2500:])
-    if not re.match(r'^wine-10\.0(?:\s|$)', version):
+    if not re.match(r'^wine-10\.0\b', version):
         raise RuntimeError('Unexpected runner version: ' + version)
     return version
+
+
+def prefix_components_ok(prefix):
+    for name in ('cmd.exe', 'ntdll.dll', 'kernel32.dll'):
+        target = windows32_dir(prefix) / name
+        if not target.is_file() or pe_machine(target) != 0x14c:
+            return False
+    return True
 
 
 def create_prefix(wine, prefix, state, save):
@@ -858,12 +879,32 @@ def create_prefix(wine, prefix, state, save):
         run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300)
         state['prefix_created'] = True; save()
     arch = prefix_arch(prefix)
+    if arch is not None and arch != PREFIX_ARCH:
+        raise RuntimeError(
+            f'This prefix is {arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
+            'Choose a new empty prefix, or rerun and answer "y" to "Replace the previous prefix/install?".')
+    # A previous run that was interrupted (e.g. out of memory) can leave system.reg
+    # behind while system32 is still empty. Repair it instead of failing forever.
+    if not fresh and (arch is None or not prefix_components_ok(prefix)):
+        say('The existing prefix is incomplete (an earlier run stopped during wineboot); repairing it ...', '33')
+        run([wine, 'wineboot', '--init'], env=wine_env(prefix), timeout=300)
+        state['prefix_created'] = True; save()
+        arch = prefix_arch(prefix)
+        if arch is not None and arch != PREFIX_ARCH:
+            raise RuntimeError(
+                f'This prefix is {arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
+                'Choose a new empty prefix, or rerun and answer "y" to "Replace the previous prefix/install?".')
     if arch != PREFIX_ARCH:
-        raise RuntimeError(f'Expected {PREFIX_ARCH} prefix for {ROUTE}, found {arch!r}; no conversion is attempted.')
-    for name in ('cmd.exe', 'ntdll.dll', 'kernel32.dll'):
-        target = windows32_dir(prefix) / name
-        if not target.is_file() or pe_machine(target) != 0x14c:
-            raise RuntimeError(f'Missing or non-i386 Windows component: {target}')
+        raise RuntimeError(
+            f'This prefix has no readable architecture ({arch!r}) after repair; it needs {PREFIX_ARCH}. '
+            'Rerun and answer "y" to "Replace the previous prefix/install?".')
+    broken = [n for n in ('cmd.exe', 'ntdll.dll', 'kernel32.dll')
+              if not (windows32_dir(prefix) / n).is_file()
+              or pe_machine(windows32_dir(prefix) / n) != 0x14c]
+    if broken:
+        raise RuntimeError(
+            'Wine still cannot use this prefix: ' + ', '.join(broken) + ' are missing or not 32-bit. '
+            f'Rerun and answer "y" to "Replace the previous prefix/install?" (or delete {prefix} and rerun).')
     probe = windows32_dir(prefix) / 'cmd.exe'
     rc, text = run([wine, str(probe), '/d', '/c', 'echo WIN32_APP_OK'],
                    env=wine_env(prefix), timeout=120, check=False)
@@ -988,7 +1029,7 @@ def directplay_registered(wine, prefix):
 
 
 def winetricks_cache_dirs():
-    # Winetricks uses $WINETRICKS_CACHE when set, else $XDG_CACHE_HOME/winetricks.
+    # Winetricks uses $W_CACHE when set, else $XDG_CACHE_HOME/winetricks.
     return (CACHE / 'xdg' / 'winetricks', CACHE / 'winetricks')
 
 
@@ -1023,7 +1064,7 @@ def install_components(wine, prefix, state, save):
     # Our wrappers are shell scripts, which it cannot read; without the real
     # binaries it assumes a nonexistent "wine64", and its %AppData% probe fails.
     runner = runner_path()
-    env = wine_env(prefix, {'WINETRICKS_CACHE': str(CACHE / 'winetricks'),
+    env = wine_env(prefix, {'W_CACHE': str(winetricks_cache_dirs()[0]),
                             'XDG_CACHE_HOME': str(CACHE / 'xdg'),
                             'WINE_BIN': str(runner / 'bin' / 'wine'),
                             'WINESERVER_BIN': str(runner / 'bin' / 'wineserver')})
@@ -1105,18 +1146,19 @@ def make_icon(exe, ident, title):
     return svg
 
 
-LAUNCHER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\numask 077\nBASE=@BASE_Q@\nRUNNER=@RUNNER_Q@\nPREFIX=@PREFIX_Q@\nGAME=@GAME_Q@\nDRIVE_PREF=@DRIVE_Q@\nGAME_REL=@REL_Q@\nMARKER=@MARKER_Q@\nFIXED_TARGET=@TARGET_Q@\nPREFIX_ARCH=@ARCH_Q@\nROUTE=@ROUTE_Q@\nTITLE=@TITLE_Q@\nBIN="$BASE/bin"\nLOG="$BASE/logs/@SLUG@-$(date +%Y%m%d-%H%M%S)-$$.log"\n[[ -x "$BIN/wine" && -x "$RUNNER/bin/wine" ]] || { echo \'Wine runner/wrapper missing.\' >&2; exit 1; }\n[[ -f "$PREFIX/system.reg" ]] || { echo \'Prefix missing.\' >&2; exit 1; }\ngrep -q "^#arch=$PREFIX_ARCH\\$" "$PREFIX/system.reg" || { echo \'Wrong prefix architecture.\' >&2; exit 1; }\nfor var in ${!WINE@} ${!BOX64_@} ${!BOX86_@} ${!FEX_@}; do\n    unset "$var"\ndone\nunset LD_PRELOAD LD_LIBRARY_PATH STAGING_WRITECOPY VOOBLY_DLLOVERRIDES\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="$PREFIX" WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES=\'mscoree,mshtml,winemenubuilder.exe=d\'\nexport WINEDEBUG=\'-all,err+all\'\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_NOBANNER=1 BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\nmkdir -p "$BASE/logs"\n# Locks are per shared game directory, not per emulator/prefix.\nLOCKFILE=@LOCK_Q@\nmkdir -p "$(dirname "$LOCKFILE")"\nexec 9>"$LOCKFILE"\nflock -n 9 || { echo \'Another managed game/Voobly launcher is using this game directory.\' >&2; exit 1; }\nHELPER="$BASE/tools/clear-directplay-conflict.sh"\nif [[ -x "$HELPER" ]]; then\n    # Force-start: always free port 47624 before launching.\n    "$HELPER" --force || echo "warning: port 47624 is still in use; continuing anyway." >&2\nfi\nensure_drive() {\n    local letter link\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ "$(readlink -f "$link" 2>/dev/null)" == "$(readlink -f "$GAME")" ]]; then\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ ! -e "$link" && ! -L "$link" ]]; then\n            ln -s -- "$GAME" "$link" || return 1\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    return 1\n}\nif [[ -n "$GAME_REL" ]]; then\n    TARGET="$GAME/$GAME_REL"\nelse\n    TARGET="$FIXED_TARGET"\n    DRIVE="$(ensure_drive || true)"\n    if [[ -n "$DRIVE" ]]; then\n        printf \'Game mapping: %s -> %s\\n\' "$DRIVE" "$GAME"\n    else\n        echo \'No spare drive letter; select the game through Z: in Voobly.\' >&2\n    fi\nfi\n[[ -f "$TARGET" ]] || { echo "Missing executable: $TARGET" >&2; exit 1; }\ncd "$GAME" || exit 1\nprintf \'Starting %s via %s without a time limit.\\nLog: %s\\n\' "$TITLE" "$ROUTE" "$LOG"\n"$WINE" "$TARGET" @ARGS@ "$@" 9>&- >"$LOG" 2>&1 &\nchild=$!\n# Sample process mappings to flag accidental fallback to the other emulator.\nsleep 1\nif ! python3 "$BASE/tools/audit-route.py" "$PREFIX" "$ROUTE" >>"$LOG" 2>&1; then\n    echo "Wrong emulator detected. Close the application; inspect $LOG" >&2\nfi\nwait "$child"\nrc=$?\nprintf \'@SLUG@_EXIT=%s\\nLog: %s\\n\' "$rc" "$LOG"\n[[ "$rc" -eq 0 ]] || tail -n 80 "$LOG"\nexit "$rc"\n'
+LAUNCHER_TEMPLATE = '#!/usr/bin/env bash\nset -uo pipefail\numask 077\nBASE=@BASE_Q@\nRUNNER=@RUNNER_Q@\nPREFIX=@PREFIX_Q@\nGAME=@GAME_Q@\nDRIVE_PREF=@DRIVE_Q@\nGAME_REL=@REL_Q@\nFIXED_TARGET=@TARGET_Q@\nPREFIX_ARCH=@ARCH_Q@\nROUTE=@ROUTE_Q@\nTITLE=@TITLE_Q@\nBIN="$BASE/bin"\nLOG="$BASE/logs/@SLUG@-$(date +%Y%m%d-%H%M%S)-$$.log"\n[[ -x "$BIN/wine" && -x "$RUNNER/bin/wine" ]] || { echo \'Wine runner/wrapper missing.\' >&2; exit 1; }\n[[ -f "$PREFIX/system.reg" ]] || { echo \'Prefix missing.\' >&2; exit 1; }\ngrep -q "^#arch=$PREFIX_ARCH\\$" "$PREFIX/system.reg" || { echo \'Wrong prefix architecture.\' >&2; exit 1; }\nfor var in ${!WINE@} ${!BOX64_@} ${!BOX86_@} ${!FEX_@}; do\n    unset "$var"\ndone\nunset LD_PRELOAD LD_LIBRARY_PATH STAGING_WRITECOPY VOOBLY_DLLOVERRIDES\nexport WINE="$BIN/wine" WINESERVER="$BIN/wineserver"\nexport WINEPREFIX="$PREFIX" WINEARCH="$PREFIX_ARCH"\nexport PATH="$BIN:$RUNNER/bin:$PATH"\nexport WINEDLLOVERRIDES=\'mscoree,mshtml,winemenubuilder.exe=d\'\nexport WINEDEBUG=\'-all,err+all\'\nif [[ "$ROUTE" == box64 ]]; then\n    export BOX64_NOBANNER=1 BOX64_LD_LIBRARY_PATH=@X64LD_Q@\nfi\nmkdir -p "$BASE/logs" "$BASE/tmp"\nexport TMPDIR="$BASE/tmp"\n# Locks are per shared game directory, not per emulator/prefix.\nLOCKFILE=@LOCK_Q@\nmkdir -p "$(dirname "$LOCKFILE")"\nexec 9>"$LOCKFILE"\nflock -n 9 || { echo \'Another managed game/Voobly launcher is using this game directory.\' >&2; exit 1; }\nHELPER="$BASE/tools/clear-directplay-conflict.sh"\nif [[ -x "$HELPER" ]]; then\n    # Force-start: always free port 47624 before launching.\n    "$HELPER" --force || echo "warning: port 47624 is still in use; continuing anyway." >&2\nfi\nensure_drive() {\n    local letter link\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ "$(readlink -f "$link" 2>/dev/null)" == "$(readlink -f "$GAME")" ]]; then\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    for letter in "$DRIVE_PREF" y x w v u t s r q p o n m l k j i h g f e d; do\n        link="$PREFIX/dosdevices/$letter:"\n        if [[ ! -e "$link" && ! -L "$link" ]]; then\n            ln -s -- "$GAME" "$link" || return 1\n            printf \'%s:\' "${letter^^}"; return\n        fi\n    done\n    return 1\n}\nif [[ -n "$GAME_REL" ]]; then\n    TARGET="$GAME/$GAME_REL"\nelse\n    TARGET="$FIXED_TARGET"\n    DRIVE="$(ensure_drive || true)"\n    if [[ -n "$DRIVE" ]]; then\n        printf \'Game mapping: %s -> %s\\n\' "$DRIVE" "$GAME"\n    else\n        echo \'No spare drive letter; select the game through Z: in Voobly.\' >&2\n    fi\nfi\n[[ -f "$TARGET" ]] || { echo "Missing executable: $TARGET" >&2; exit 1; }\ncd "$GAME" || exit 1\nprintf \'Starting %s via %s without a time limit.\\nLog: %s\\n\' "$TITLE" "$ROUTE" "$LOG"\n"$WINE" "$TARGET" @ARGS@ "$@" 9>&- >"$LOG" 2>&1 &\nchild=$!\n# Sample process mappings to flag accidental fallback to the other emulator.\nsleep 1\nif ! python3 "$BASE/tools/audit-route.py" "$PREFIX" "$ROUTE" >>"$LOG" 2>&1; then\n    echo "Wrong emulator detected. Close the application; inspect $LOG" >&2\nfi\nwait "$child"\nrc=$?\nprintf \'@SLUG@_EXIT=%s\\nLog: %s\\n\' "$rc" "$LOG"\n[[ "$rc" -eq 0 ]] || tail -n 80 "$LOG"\nexit "$rc"\n'
 
 
-def make_launcher(slug, title, target, args, runner, prefix, source, drive, fex, rel='', marker=''):
+def make_launcher(slug, title, target, args, runner, prefix, source, drive, fex, rel=''):
     gameid = hashlib.sha256(str(Path(source).resolve()).encode()).hexdigest()[:24]
     values = {
         '@BASE_Q@': DATA, '@RUNNER_Q@': runner, '@PREFIX_Q@': prefix,
         '@GAME_Q@': source, '@DRIVE_Q@': 'y' if drive.upper().startswith('Z') else drive[0].lower(),
-        '@REL_Q@': rel, '@MARKER_Q@': marker, '@TARGET_Q@': target,
+        '@REL_Q@': rel, '@TARGET_Q@': target,
         '@ARCH_Q@': PREFIX_ARCH, '@ROUTE_Q@': ROUTE, '@TITLE_Q@': title,
         '@LOCK_Q@': BASE_DATA / 'locks' / (gameid + '.lock'),
-        '@X64LD_Q@': shlex.quote(box64_ld_library_path()),
+        # Values below are quoted once by the replacement loop, so do not pre-quote.
+        '@X64LD_Q@': box64_ld_library_path(),
     }
     text = LAUNCHER_TEMPLATE
     for key, value in values.items(): text = text.replace(key, shlex.quote(str(value)))
@@ -1136,6 +1178,8 @@ def menu_entry(slug, title, launcher, icon, ident, source):
     text += f'Path={desktop_escape(source)}\nIcon={desktop_escape(icon)}\nTerminal=false\n'
     text += 'Categories=Game;StrategyGame;\nStartupNotify=false\n'
     if file.exists() and file.read_text() != text:
+        for old in file.parent.glob(file.name + '.bak-*'):
+            old.unlink(missing_ok=True)
         shutil.copy2(file, file.with_suffix('.desktop.bak-' + STAMP))
     atomic(file, text, 0o755)
     if shutil.which('desktop-file-validate'): run(['desktop-file-validate', file], check=False)
@@ -1153,7 +1197,15 @@ DEFAULT_PREFIX=@PREFIX_Q@
 WINESERVER_BIN=@WINESERVER_Q@
 PREFIX="${WINEPREFIX:-$DEFAULT_PREFIX}"
 command -v ss >/dev/null || { echo 'ss is required (iproute2/iproute).' >&2; exit 1; }
-sockets() { ss -H -lntup 'sport = :47624'; }
+sockets() {
+    # -H is recent iproute2 only; older ss silently printed nothing and the
+    # helper then claimed the port was free.
+    if ss -H -lntup 'sport = :47624' >/dev/null 2>&1; then
+        ss -H -lntup 'sport = :47624'
+    else
+        ss -lntup 'sport = :47624' 2>/dev/null | tail -n +2
+    fi
+}
 current="$(sockets)"
 [[ -n "$current" ]] || exit 0
 printf 'Port 47624 is occupied:
@@ -1260,12 +1312,21 @@ def main():
 
     ident = hashlib.sha256(str(prefix).encode()).hexdigest()[:12]
     statefile = DATA / 'installs' / (ident + '.json')
-    state = json.loads(statefile.read_text()) if statefile.exists() else {'id': ident, 'source': str(source)}
-    if state['source'] != str(source): raise RuntimeError('This prefix is registered to a different source; select a new prefix.')
-    if (prefix.exists() and any(prefix.iterdir()) and not statefile.exists()
-            and not str(prefix).startswith(str(DATA) + os.sep)):
+    try:
+        state = json.loads(statefile.read_text()) if statefile.exists() else {'id': ident, 'source': str(source)}
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(f'Unreadable state file {statefile} ({exc}); remove it or rerun with "Replace".') from exc
+    if state.get('source') != str(source):
+        raise RuntimeError('This prefix is registered to a different source; select a new prefix.')
+    try:
+        nonempty = prefix.exists() and any(prefix.iterdir())
+    except OSError as exc:
+        raise RuntimeError(f'Cannot inspect the prefix {prefix}: {exc}') from exc
+    if nonempty and not statefile.exists() and not str(prefix).startswith(str(DATA) + os.sep):
         raise RuntimeError('Nonempty unmanaged prefix: refusing to mutate it. Choose a new empty prefix.')
 
+    # Capture the previous route before overwriting it, or the switch is never detected.
+    previous = state.get('route')
     state.update(route=ROUTE, prefix_architecture=PREFIX_ARCH)
     say(f'\nHost: {machine}\nOriginal: {source}\nConquerors: {aoc_rel}\nSetup: {setup}\nPrefix: {prefix}')
     say(f'Route: {ROUTE} | Wine archive: {WINE_ARCHIVE} | prefix: {PREFIX_ARCH}\n'
@@ -1273,7 +1334,6 @@ def main():
     if not yes('Proceed with this configuration?', True): return
     def save(): atomic(statefile, json.dumps(state, indent=2))
 
-    previous = state.get('route')
     if previous and previous != ROUTE:
         say(f'Switching the emulator for this prefix: {previous} -> {ROUTE}; '
             f'stopping {previous} processes on it first.', '33')
@@ -1284,8 +1344,11 @@ def main():
     if fresh is not None:
         state = fresh
 
-    if prefix_arch(prefix) not in (None, PREFIX_ARCH):
-        raise RuntimeError('Prefix architecture does not match this route; select a new prefix.')
+    found_arch = prefix_arch(prefix)
+    if found_arch not in (None, PREFIX_ARCH):
+        raise RuntimeError(
+            f'This prefix is {found_arch}, but the {ROUTE} route needs {PREFIX_ARCH}. '
+            'Rerun and answer "y" to "Replace the previous prefix/install?", or choose a new empty prefix.')
 
     stage(2, 'Distribution, prebuilt emulator and helper preflight')
     fex = None
@@ -1381,8 +1444,7 @@ def main():
     for slug, (script, title, target, args) in launchers.items():
         rel = aok_rel if slug == 'aok' else aoc_rel_posix
         created[slug] = make_launcher(script, title, target, args, runner, prefix, source, drive, fex, rel)
-    created['voobly'] = make_launcher('play-voobly', 'Voobly', str(voobly), '', runner, prefix, source, drive, fex,
-                                      marker=str(aoc_rel).replace(os.sep, '\\'))
+    created['voobly'] = make_launcher('play-voobly', 'Voobly', str(voobly), '', runner, prefix, source, drive, fex)
 
     entries, icons_used = [], []
     for slug, (script, title, target, args) in launchers.items():
