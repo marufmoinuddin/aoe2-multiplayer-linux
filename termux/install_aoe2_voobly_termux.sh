@@ -734,7 +734,11 @@ case "$cmd" in
         aoe_say "Mode: ${AOE_RES:-none}; desktop: ${resolved:-disabled}; DISPLAY=$DISPLAY" ;;
     d3d-gdi)
         aoe_d3d_gdi && aoe_say "Direct3D renderer: gdi (DirectDrawRenderer removed)." ;;
-    aoe2|aoc)     game_launch aoe2 "$AOC_REL" "$@" ;;
+    aoe2|aoc)
+        # Standalone UserPatch 1.5/1.6: Voobly's anticheat2/age/vooblynat2 need the
+        # Voobly client and crash when loaded directly. Keep hf_env's ddraw overrides.
+        export WINEDLLOVERRIDES="${WINEDLLOVERRIDES:+$WINEDLLOVERRIDES;}anticheat2=d;age=d;vooblynat2=d"
+        game_launch aoe2 "$AOC_REL" "$@" ;;
     aok)          game_launch aok "$AOK_REL" "$@" ;;
     mount-game)
         if [ "${GAME_MODE:-keep}" = bind ]; then aoe_say "Game folder is mounted: $GAME_DIR"
