@@ -431,6 +431,8 @@ def configure_route():
     parser.add_argument('--emulator', type=Path, help='Existing native ARM64 FEX or Box64 executable')
     parser.add_argument('--verbose', '-v', action='store_true',
                         help='Show every command and its output while the stages run')
+    parser.add_argument('--no-voobly-antivm-patch', action='store_true',
+                        help="Do not NOP Voobly lobby.dll's VMware probe (it crashes under Wine WoW64)")
     OPTIONS = parser.parse_args()
     VERBOSE = OPTIONS.verbose
     machine = platform.machine().lower()
@@ -1024,6 +1026,51 @@ def map_drive(wine, prefix, source, aoc_rel):
     if not visible:
         raise RuntimeError('Game is not accessible through the selected Wine route.\n' + text[-1500:])
     return 'Z:', win_path
+
+
+# Voobly's lobby.dll probes the VMware backdoor:
+#   mov eax,'VMXh'; mov ebx,0; mov ecx,0xA; mov edx,'VX'; in eax,dx
+# On bare metal that privileged instruction raises #GP, which its SEH handler
+# catches. Wine's new WoW64 does not forward the 32-bit #GP to that handler
+# (Wine bug 59834 class), so entering a lobby dies. NOP the `in`; the following
+# cmp/sete then reports "not VMware", which is the correct bare-metal result.
+VOOBLY_VMX_PATTERN = bytes.fromhex(
+    'B8 68 58 4D 56 BB 00 00 00 00 B9 0A 00 00 00 BA 58 56 00 00 ED')
+VOOBLY_VMX_FALLBACK = bytes.fromhex('BA 58 56 00 00 ED')
+VOOBLY_VMX_PATCHED = VOOBLY_VMX_PATTERN[:-1] + b'\x90'
+VOOBLY_VMX_FALLBACK_PATCHED = VOOBLY_VMX_FALLBACK[:-1] + b'\x90'
+
+
+def patch_voobly_antivm(voobly):
+    lobby = Path(voobly).parent / 'lobby.dll'
+    if not lobby.is_file():
+        say('Voobly lobby.dll not found; anti-VM probe not patched.', '33')
+        return False
+    data = bytearray(lobby.read_bytes())
+    patched = 0
+    for pattern in (VOOBLY_VMX_PATTERN, VOOBLY_VMX_FALLBACK):
+        start = 0
+        while True:
+            pos = data.find(pattern, start)
+            if pos < 0:
+                break
+            off = pos + len(pattern) - 1
+            if data[off] == 0xED:
+                data[off] = 0x90
+                patched += 1
+            start = off + 1
+    if patched == 0:
+        if data.find(VOOBLY_VMX_PATCHED) >= 0 or data.find(VOOBLY_VMX_FALLBACK_PATCHED) >= 0:
+            say('Voobly lobby.dll: anti-VM probe already patched.', '32')
+            return True
+        say('Voobly lobby.dll: VMware probe not found (different version); not patched.', '33')
+        return False
+    backup = lobby.with_name(lobby.name + f'.bak-{STAMP}')
+    if not backup.exists():
+        shutil.copy2(lobby, backup)
+    lobby.write_bytes(data)
+    say(f'Voobly lobby.dll: disabled the VMware anti-VM probe (backup: {backup.name}).', '33')
+    return True
 
 
 def _copy_missing(src, dst, label):
@@ -1654,6 +1701,8 @@ def main():
         raise RuntimeError('Installed Voobly is not a valid x86/x64 executable.')
     atomic(client_file, str(voobly) + '\n')
     state['voobly'] = str(voobly); save()
+    if not OPTIONS.no_voobly_antivm_patch:
+        patch_voobly_antivm(voobly)
 
     # Only a fresh install can leave a pending prefix update behind.
     if installed_now:

@@ -62,6 +62,7 @@ DIRECTX_MIRRORS=(
 
 GAME_DIR_ARG=""; GAME_MODE_ARG=""; SETUP_ARG=""; PREFIX_ARG=""; ASSUME_YES=0; REFRESH_ONLY=0
 WANT_DIRECTPLAY=1; NO_DIRECTPLAY=0; DP_CLI=0; REINSTALL_HANGOVER=0; RESET_PREFIX=0
+NO_ANTIVM_PATCH=0
 C_ON=""; { [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; } && C_ON=1
 
 # ------------------------------------------------------------------ UI helpers
@@ -1278,6 +1279,55 @@ ensure_vcrun() {
     fi
 }
 
+# Voobly's lobby.dll probes the VMware backdoor with a privileged `in`.
+# Wine's WoW64 does not forward that 32-bit #GP to the app's SEH handler
+# (Wine bug 59834 class), so entering a lobby crashes. NOP the `in`.
+patch_voobly_antivm() {
+    if [ "${NO_ANTIVM_PATCH:-0}" = 1 ]; then
+        say "Skipping the Voobly anti-VM patch (--no-antivm-patch)."
+        return 0
+    fi
+    local lobby out
+    lobby="$(dirname "$VOOBLY_EXE")/lobby.dll"
+    [ -f "$lobby" ] || { warn "Voobly lobby.dll not found; anti-VM probe not patched."; return 0; }
+    out="$(python3 - "$lobby" "$STAMP" <<'PY'
+import sys, shutil, pathlib
+lobby = pathlib.Path(sys.argv[1]); stamp = sys.argv[2]
+pat = bytes.fromhex('B8 68 58 4D 56 BB 00 00 00 00 B9 0A 00 00 00 BA 58 56 00 00 ED')
+d = bytearray(lobby.read_bytes())
+n = 0
+for pattern in (pat, bytes.fromhex('BA 58 56 00 00 ED')):
+    start = 0
+    while True:
+        p = d.find(pattern, start)
+        if p < 0:
+            break
+        off = p + len(pattern) - 1
+        if d[off] == 0xED:
+            d[off] = 0x90
+            n += 1
+        start = off + 1
+if n == 0:
+    if d.find(pat[:-1] + b'\x90') >= 0 or d.find(bytes.fromhex('BA 58 56 00 00 90')) >= 0:
+        print('already')
+    else:
+        print('notfound')
+    raise SystemExit
+backup = lobby.with_name(lobby.name + '.bak-' + stamp)
+if not backup.exists():
+    shutil.copy2(lobby, backup)
+lobby.write_bytes(d)
+print('patched')
+PY
+)" || out=failed
+    case "$out" in
+        patched)  ok "Voobly lobby.dll: disabled the VMware anti-VM probe (backup lobby.dll.bak-$STAMP)." ;;
+        already)  ok "Voobly lobby.dll: anti-VM probe already patched." ;;
+        notfound) warn "Voobly lobby.dll: VMware probe not found (different version); not patched." ;;
+        *)        warn "Voobly lobby.dll: could not patch the anti-VM probe." ;;
+    esac
+}
+
 # Voobly's Game Diagnostic checks <game>\age2_x1\age2_x1.exe, the language DLLs
 # in the game root, and the DirectPlay/Microsoft Games keys. Reproduce it so the
 # first Voobly launch finds the game without running the tool.
@@ -1429,6 +1479,7 @@ stage_voobly() {
     fi
     pe_machine "$found" >/dev/null || die "Installed Voobly is not a valid executable: $found"
     VOOBLY_EXE=$found; save_state
+    patch_voobly_antivm
     if register_voobly_game; then
         # The registration may have moved a root age2_x1.exe.
         AOC_REL="age2_x1/age2_x1.exe"; save_state
@@ -1543,7 +1594,7 @@ show_help() {
             "Usage: bash install.sh [--game DIR] [--game-mode copy|root|keep]" \
             "                       [--voobly-setup FILE] [--prefix DIR] [--res auto|WxH|none]" \
             "                       [--refresh-launchers-only] [--no-directplay]" \
-            "                       [--reset-prefix] [--reinstall-hangover] [--yes]" \
+            "                       [--no-antivm-patch] [--reset-prefix] [--reinstall-hangover] [--yes]" \
             "Run the downloaded file directly for the full description."
     fi
 }
@@ -1566,6 +1617,7 @@ parse_args() {
             --refresh-launchers-only) REFRESH_ONLY=1; shift ;;
             --directplay)         WANT_DIRECTPLAY=1; NO_DIRECTPLAY=0; DP_CLI=1; shift ;;
             --no-directplay)      WANT_DIRECTPLAY=0; NO_DIRECTPLAY=1; DP_CLI=1; shift ;;
+            --no-antivm-patch)    NO_ANTIVM_PATCH=1; shift ;;
             --reset-prefix)       RESET_PREFIX=1; shift ;;
             --reinstall-hangover) REINSTALL_HANGOVER=1; shift ;;
             --yes|-y)             ASSUME_YES=1; shift ;;
